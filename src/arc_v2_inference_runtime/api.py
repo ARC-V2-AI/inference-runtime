@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import time
@@ -995,7 +996,7 @@ async def completions(req: CompletionRequest, request: Request, response: Respon
 
 @app.post(version_string("/audio/speech"))
 async def audio_speech(req: AudioSpeechRequest, request: Request):
-    """Synthesize local speech to WAV, or stream low-latency mono PCM chunks."""
+    """Synthesize local speech to WAV, or stream JSONL audio chunks."""
     engine = _get_engine(request)
     request_id = _request_id(request)
     event_hub = _event_hub(request)
@@ -1042,18 +1043,37 @@ async def audio_speech(req: AudioSpeechRequest, request: Request):
 
         first_samples, sample_rate, provider, voice, first_text = first
 
-        def pcm_body():
+        def encode_chunk(
+            samples, chunk_rate: int, chunk_text: str, sequence: int,
+            chunk_provider: str, chunk_voice: str,
+        ) -> bytes:
+            packet = {
+                "type": "audio_chunk",
+                "sequence": sequence,
+                "sample_rate": chunk_rate,
+                "provider": chunk_provider,
+                "voice": chunk_voice,
+                "text": chunk_text,
+                "audio": base64.b64encode(encode_pcm16(samples)).decode("ascii"),
+                "format": "pcm_s16le_mono",
+            }
+            return (json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+        def chunk_body():
             from arc_v2_inference_runtime.engine.audio_tts import encode_pcm16
             try:
-                yield encode_pcm16(first_samples)
+                yield encode_chunk(first_samples, sample_rate, first_text, 0, provider, voice)
+                sequence = 1
                 for samples, chunk_rate, chunk_provider, chunk_voice, chunk_text in speech_stream:
                     if chunk_rate != sample_rate:
                         raise RuntimeError("TTS sample rate changed during one streamed response")
-                    yield encode_pcm16(samples)
+                    yield encode_chunk(samples, chunk_rate, chunk_text, sequence, chunk_provider, chunk_voice)
+                    sequence += 1
                 _publish_request_event(
                     event_hub, request, request_id, "speech_synthesis_completed",
                     stage="speech", status="completed", message="TTS audio stream completed",
-                    details={"provider": provider, "voice": voice, "sample_rate": sample_rate},
+                    details={"provider": provider, "voice": voice, "sample_rate": sample_rate,
+                             "audio_chunks": sequence},
                 )
             except Exception as exc:
                 log.exception("Local TTS stream failed after response start")
@@ -1061,18 +1081,22 @@ async def audio_speech(req: AudioSpeechRequest, request: Request):
                     event_hub, request, request_id, "speech_synthesis_failed",
                     stage="speech", status="failed", message=type(exc).__name__,
                 )
-                raise
+                error_packet = {
+                    "type": "error",
+                    "error": type(exc).__name__,
+                    "message": str(exc)[:500],
+                }
+                yield (json.dumps(error_packet, ensure_ascii=False) + "\n").encode("utf-8")
 
         return StreamingResponse(
-            pcm_body(),
-            media_type="audio/pcm",
+            chunk_body(),
+            media_type="application/x-ndjson",
             headers={
                 "X-ARC-Request-ID": request_id,
                 "X-ARC-Speech-Provider": provider,
                 "X-ARC-Speech-Voice": voice,
                 "X-ARC-Sample-Rate": str(sample_rate),
                 "X-ARC-Audio-Format": "pcm_s16le_mono",
-                "X-ARC-First-Chunk-Text": first_text[:256],
             },
         )
 
