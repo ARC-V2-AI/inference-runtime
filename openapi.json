@@ -61,6 +61,9 @@
               }
             }
           },
+          "409": {
+            "description": "Invalid retained-context delta or multimodal content used with a text-only retained context"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -93,7 +96,8 @@
               "maxLength": 128
             }
           }
-        ]
+        ],
+        "description": "When both X-ARC-Client-ID and X-ARC-Context-ID are supplied, request messages are a delta containing only new user/tool messages. The Runtime prepends retained messages and stores its assistant response. System/assistant messages in a later delta are rejected. Retained contexts are text-only; image/audio/video requests must use the stateless endpoint."
       }
     },
     "/v1/completions": {
@@ -504,7 +508,7 @@
     "/v1/runtime/contexts": {
       "post": {
         "summary": "Create Runtime Context",
-        "description": "Create a process-local retained inference context owned by X-ARC-Client-ID. Messages are bounded prompt state, not a durable conversation archive.",
+        "description": "Create a process-local retained inference context owned by X-ARC-Client-ID. Messages are bounded prompt state, not a durable conversation archive. Retained contexts are text-only; initial messages containing image/audio/video parts are rejected with HTTP 409.",
         "operationId": "create_runtime_context_v1_runtime_contexts_post",
         "parameters": [
           {
@@ -519,7 +523,7 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
@@ -542,6 +546,9 @@
           },
           "400": {
             "description": "Invalid client identifier or request"
+          },
+          "409": {
+            "description": "Retained Runtime contexts currently accept text-only initial messages"
           },
           "507": {
             "description": "Runtime context registry or message-state capacity exceeded"

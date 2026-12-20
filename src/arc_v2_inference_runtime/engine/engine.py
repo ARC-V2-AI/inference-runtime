@@ -455,6 +455,13 @@ class Engine:
             lambda: self._contexts.release(context_id, owner_client_id, self.model)
         )
 
+    async def invalidate_context(self, context_id: str, owner_client_id: str) -> None:
+        """Discard an uncertain active/snapshotted state so the next turn rebuilds."""
+        await self._run_context_operation(
+            lambda: self._contexts.abort_active(context_id, owner_client_id, self.model)
+            or {"invalidated": True}
+        )
+
     async def clear_kv_cache(self) -> dict[str, Any]:
         """Globally clear live KV and all binary snapshots, retaining messages for rebuild."""
 

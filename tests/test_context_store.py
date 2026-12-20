@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -128,7 +130,7 @@ def test_failed_snapshot_does_not_clear_or_replace_active_context(tmp_path):
     model.instance.marker = "client-a"
     model.instance.fail_save = True
 
-    with pytest.raises(RuntimeError, match="synthetic snapshot failure"):
+    with pytest.raises(ContextCapacityError, match="could not serialize"):
         store.activate(context_b, "desktop-b", model)
 
     assert model.clear_calls == 0
@@ -271,3 +273,73 @@ def test_context_preflight_can_reserve_room_for_assistant_output():
 
     with pytest.raises(ContextCapacityError, match="reserved assistant output"):
         store.validate_messages(messages, reserve_bytes=1024)
+
+
+def test_context_ttl_does_not_expire_a_locked_context():
+    store = _store(idle_ttl_s=60)
+    context_id = store.create("desktop")["context_id"]
+
+    async def exercise_lock() -> None:
+        lock = store.context_lock(context_id, "desktop")
+        await lock.acquire()
+        try:
+            store._contexts[context_id].last_access = time.time() - 120
+            store.snapshot_status()
+            assert context_id in store._contexts
+        finally:
+            lock.release()
+
+    asyncio.run(exercise_lock())
+
+    store.snapshot_status()
+    assert context_id not in store._contexts
+
+
+def test_context_registry_does_not_evict_a_locked_context():
+    store = _store(max_contexts=2)
+    context_a = store.create("desktop-a")["context_id"]
+    context_b = store.create("desktop-b")["context_id"]
+
+    async def exercise_lock() -> None:
+        lock = store.context_lock(context_a, "desktop-a")
+        await lock.acquire()
+        try:
+            store._contexts[context_a].last_access = time.time() - 120
+            store._contexts[context_b].last_access = time.time() - 1
+            context_c = store.create("desktop-c")["context_id"]
+            assert context_a in store._contexts
+            assert context_b not in store._contexts
+            assert context_c in store._contexts
+        finally:
+            lock.release()
+
+    asyncio.run(exercise_lock())
+
+
+def test_oversized_snapshot_does_not_evict_an_existing_target_snapshot(tmp_path):
+    store = _store(snapshot_max_bytes=128)
+    model = FakeModel(tmp_path / "model.gguf")
+    context_a = store.create("desktop-a")["context_id"]
+    context_b = store.create("desktop-b")["context_id"]
+
+    target = store._contexts[context_b]
+    target.snapshot = SimpleNamespace(
+        scores=np.zeros((1, 4), dtype=np.float32),
+        input_ids=np.arange(1, dtype=np.int32),
+        llama_state=b"target",
+        llama_state_size=6,
+    )
+    target.snapshot_bytes = 26
+    target.status = "suspended"
+    store._snapshot_bytes = 26
+
+    with pytest.raises(ContextCapacityError, match="exceeding"):
+        store._ensure_snapshot_capacity_locked(
+            129,
+            active_context_id=context_a,
+            target_context_id=context_b,
+        )
+
+    assert target.snapshot is not None
+    assert target.snapshot_bytes == 26
+    assert store._snapshot_bytes == 26

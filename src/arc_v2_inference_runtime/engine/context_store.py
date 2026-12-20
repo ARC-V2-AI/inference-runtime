@@ -17,6 +17,15 @@ from arc_v2_inference_runtime.types import ChatMessage
 logger = logging.getLogger(__name__)
 
 
+class _Unlocked:
+    @staticmethod
+    def locked() -> bool:
+        return False
+
+
+_UNLOCKED = _Unlocked()
+
+
 class ContextStoreError(RuntimeError):
     """Base error for Runtime inference-context lifecycle operations."""
 
@@ -108,6 +117,7 @@ class RuntimeContextStore:
         return [message.model_copy(deep=True) for message in messages]
 
     def _get_locked(self, context_id: str, owner_client_id: str) -> _RuntimeContext:
+        self._expire_locked()
         owner = self._validate_owner(owner_client_id)
         context = self._contexts.get(context_id)
         if context is None or context.owner_client_id != owner:
@@ -137,6 +147,7 @@ class RuntimeContextStore:
             context_id
             for context_id, context in self._contexts.items()
             if context_id != self._active_context_id
+            and not self._async_locks.get(context_id, _UNLOCKED).locked()
             and now - context.last_access > self.idle_ttl_s
         ]
         for context_id in expired:
@@ -157,6 +168,7 @@ class RuntimeContextStore:
                 candidates = [
                     item for item in self._contexts.values()
                     if item.context_id != self._active_context_id
+                    and not self._async_locks.get(item.context_id, _UNLOCKED).locked()
                 ]
                 if not candidates:
                     raise ContextCapacityError("Runtime context registry is full")
@@ -254,7 +266,7 @@ class RuntimeContextStore:
                 score_bytes = int(scores.shape[1]) * int(scores.dtype.itemsize)
             input_bytes = int(getattr(input_ids, "nbytes", 0) or 0)
             return native_bytes + score_bytes + input_bytes
-        except (AttributeError, TypeError, ValueError, OSError):
+        except (AttributeError, ImportError, TypeError, ValueError, OSError):
             # Keep fake/alternate Llama implementations usable; the actual
             # snapshot is still checked against the limit after save_state().
             return None
@@ -340,6 +352,12 @@ class RuntimeContextStore:
         active_context_id: str,
         target_context_id: str | None,
     ) -> None:
+        if required_bytes > self.snapshot_max_bytes:
+            raise ContextCapacityError(
+                f"Active context snapshot needs {required_bytes} bytes, exceeding "
+                f"the configured {self.snapshot_max_bytes}-byte host-RAM budget; "
+                "the live context was left unchanged"
+            )
         candidates = sorted(
             (
                 item for item in self._contexts.values()
@@ -394,7 +412,12 @@ class RuntimeContextStore:
             )
 
         # Save first. Any failure must leave the live KV sequence untouched.
-        state = model.instance.save_state()
+        try:
+            state = model.instance.save_state()
+        except Exception as exc:
+            raise ContextCapacityError(
+                "llama.cpp could not serialize the active context; its live sequence was retained"
+            ) from exc
         # llama-cpp-python keeps a Python-side score matrix alongside the
         # native KV state. Restored contexts set _requires_eval=True, so the
         # next generation re-evaluates the final prompt token before sampling.

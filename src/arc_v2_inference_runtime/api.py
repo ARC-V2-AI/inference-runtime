@@ -46,6 +46,7 @@ from arc_v2_inference_runtime.engine.context_store import (
     ContextNotFoundError,
     ContextStoreError,
 )
+from arc_v2_inference_runtime.engine.multimodal import has_native_multimodal_parts
 from arc_v2_inference_runtime.engine.tool_code import validate_tool_code
 
 log = logging.getLogger(__name__)
@@ -346,6 +347,11 @@ async def create_runtime_context(
     request_id = _request_id(request)
     response.headers["X-ARC-Request-ID"] = request_id
     client_id = _required_client_id(request)
+    if has_native_multimodal_parts(payload.messages):
+        raise HTTPException(
+            status_code=409,
+            detail="Retained Runtime contexts currently support text-only initial messages",
+        )
     try:
         result = engine.create_context(client_id, payload.messages)
     except ContextStoreError as exc:
@@ -600,15 +606,26 @@ async def _chat_completions(req: ChatRequest, request: Request, response: Respon
         await lock.acquire()
         acquired = True
         prior_messages = engine.context_messages(context_id, owner_client_id)
-        if prior_messages and any(message.role == "system" for message in req.messages):
+        combined = req.model_copy(update={"messages": [*prior_messages, *req.messages]})
+        if has_native_multimodal_parts(combined.messages):
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    "System messages are immutable after the first context turn. "
-                    "Create a new context to change trusted instructions."
+                    "Retained Runtime contexts currently support text-only turns. "
+                    "Use the stateless chat endpoint for multimodal requests."
                 ),
             )
-        combined = req.model_copy(update={"messages": [*prior_messages, *req.messages]})
+        if prior_messages and any(
+            message.role in {"system", "assistant"} for message in req.messages
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Retained-context deltas may contain only new user/tool messages. "
+                    "System instructions and assistant responses are already retained by "
+                    "the Runtime; create a new context to change trusted instructions."
+                ),
+            )
         result = await _chat_completions_impl(
             combined, request, response,
             context_id=context_id, context_owner_id=owner_client_id,

@@ -299,6 +299,8 @@ Use the returned `ctx-...` ID. Send only the new user message:
 
 When `X-ARC-Context-ID` is present, `messages` means **new messages since the previous successful turn**, not the full transcript. The Runtime prepends its bounded context messages, renders the complete prompt with the model's actual chat template, and relies on llama.cpp's token-prefix matching to reuse an unchanged prompt/KV prefix. The assistant response is added to the retained context by the Runtime. Do not send that assistant response again on the next request.
 
+Retained contexts are currently text-only. Context creation and chat requests containing image, audio or video parts return HTTP 409; use the stateless chat endpoint for multimodal turns until the snapshot/restore path has been validated with the native media handlers.
+
 For tool cycles, the assistant tool-call message has already been retained by the Runtime. After executing a returned tool call on the Client, send only the new `role="tool"` result message(s). The Client must still append the assistant tool-call message and tool output to its own durable transcript in order.
 
 The Runtime serializes context operations. Switching from context A to context B saves A's complete llama.cpp state to host RAM, clears the active KV sequence, and then restores B if a compatible snapshot exists. Only one sequence is active in the primary model context; this deliberately avoids allocating multiple full KV sequences on an approximately 8 GB VRAM machine. Model weights are not unloaded during a context switch.

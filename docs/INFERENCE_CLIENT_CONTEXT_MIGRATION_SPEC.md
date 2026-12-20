@@ -45,7 +45,7 @@ The Runtime branch adds the following context routes:
 | POST | /v1/runtime/contexts/{context_id}/resume | Restore a compatible snapshot or mark the context for reconstruction |
 | DELETE | /v1/runtime/contexts/{context_id} | Release one context and its snapshot |
 
-The existing OpenAI-compatible endpoint remains POST /v1/chat/completions.
+The existing OpenAI-compatible endpoint remains POST /v1/chat/completions. Retained contexts currently support text-only turns; requests containing image, audio or video parts are rejected with HTTP 409 and must use the existing stateless multimodal path instead.
 
 When the caller omits X-ARC-Context-ID, the endpoint keeps its legacy stateless behavior. When the caller supplies both X-ARC-Client-ID and X-ARC-Context-ID, the request enters retained-context mode and its messages array contains only new messages since the previous successful turn.
 
@@ -299,6 +299,7 @@ The Client migration should not be considered complete until these behaviors are
 10. Streaming cancellation: verify partial assistant output is not recorded as a completed turn and the Client reconciles uncertain state.
 11. Legacy compatibility: existing stateless chat/completion APIs and callers remain unchanged.
 12. No transcript leakage: the Client does not send old full history on retained-context requests and does not place raw full tool outputs in Runtime events.
+13. Text-only boundary: the Client uses stateless requests for multimodal turns and handles the Runtime's HTTP 409 retained-context rejection without corrupting local history.
 
 ## 11. Implementation sequence in the inference-client repository
 
@@ -333,6 +334,7 @@ The current implementation does not provide:
 - Runtime-managed semantic summarization or archive-reference retrieval.
 - Multiple simultaneously live KV sequences in the primary model context.
 - A completed inference-client SDK integration; that is the purpose of this companion spec.
+- Retained-context support for image/audio/video turns. The current backend rejects these requests rather than implying unverified snapshot support.
 - A hardware benchmark proving the 20–30 second suspend/restore target. Measure real times with the model and machine used in deployment.
 
 The score matrix in the llama-cpp-python state object is compacted to its last row before storing a RAM snapshot. This relies on the binding's restore path forcing an evaluation before subsequent sampling. The fake-backend tests cover lifecycle invariants, but this optimization and the full save/restore path still require an integration test against the actual installed CUDA build.
