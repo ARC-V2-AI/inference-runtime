@@ -7,6 +7,12 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/release-runtime.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/release-runtime.yml"
   workflow_dispatch:
 
 permissions:
@@ -44,6 +50,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload assets to the existing GitHub release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
