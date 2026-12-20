@@ -17,15 +17,6 @@ from arc_v2_inference_runtime.types import ChatMessage
 logger = logging.getLogger(__name__)
 
 
-class _Unlocked:
-    @staticmethod
-    def locked() -> bool:
-        return False
-
-
-_UNLOCKED = _Unlocked()
-
-
 class ContextStoreError(RuntimeError):
     """Base error for Runtime inference-context lifecycle operations."""
 
@@ -95,6 +86,10 @@ class RuntimeContextStore:
             self._get_locked(context_id, owner_client_id)
             return self._async_locks.setdefault(context_id, asyncio.Lock())
 
+    def _context_is_locked(self, context_id: str) -> bool:
+        lock = self._async_locks.get(context_id)
+        return lock.locked() if lock is not None else False
+
     @staticmethod
     def _validate_owner(owner_client_id: str) -> str:
         value = owner_client_id.strip()
@@ -119,6 +114,12 @@ class RuntimeContextStore:
     def _get_locked(self, context_id: str, owner_client_id: str) -> _RuntimeContext:
         self._expire_locked()
         owner = self._validate_owner(owner_client_id)
+        if (
+            len(context_id) != 36
+            or not context_id.startswith("ctx-")
+            or any(char not in "0123456789abcdef" for char in context_id[4:])
+        ):
+            raise ContextNotFoundError("Inference context was not found")
         context = self._contexts.get(context_id)
         if context is None or context.owner_client_id != owner:
             # Do not reveal whether another client owns the supplied ID.
@@ -147,7 +148,7 @@ class RuntimeContextStore:
             context_id
             for context_id, context in self._contexts.items()
             if context_id != self._active_context_id
-            and not self._async_locks.get(context_id, _UNLOCKED).locked()
+            and not self._context_is_locked(context_id)
             and now - context.last_access > self.idle_ttl_s
         ]
         for context_id in expired:
@@ -168,7 +169,7 @@ class RuntimeContextStore:
                 candidates = [
                     item for item in self._contexts.values()
                     if item.context_id != self._active_context_id
-                    and not self._async_locks.get(item.context_id, _UNLOCKED).locked()
+                    and not self._context_is_locked(item.context_id)
                 ]
                 if not candidates:
                     raise ContextCapacityError("Runtime context registry is full")
@@ -316,10 +317,57 @@ class RuntimeContextStore:
             llama_version = "unknown"
 
         config = model.config
+        instance = model.instance
+        tokenizer = getattr(instance, "tokenizer_", None)
+        tokenizer_type = (
+            f"{type(tokenizer).__module__}.{type(tokenizer).__qualname__}"
+            if tokenizer is not None
+            else "unknown"
+        )
+        vocab_digest = hashlib.sha256()
+        vocab_tokens = raw_metadata.get("tokenizer.ggml.tokens")
+        if isinstance(vocab_tokens, list):
+            for token in vocab_tokens:
+                encoded = str(token).encode("utf-8")
+                vocab_digest.update(len(encoded).to_bytes(4, "big"))
+                vocab_digest.update(encoded)
+            tokenizer_vocab_sha256 = vocab_digest.hexdigest()
+        else:
+            tokenizer_vocab_sha256 = "unavailable"
+
+        context_params = getattr(instance, "context_params", None)
+        context_parameter_names = (
+            "n_ctx",
+            "n_batch",
+            "n_ubatch",
+            "rope_scaling_type",
+            "rope_freq_base",
+            "rope_freq_scale",
+            "yarn_ext_factor",
+            "yarn_attn_factor",
+            "yarn_beta_fast",
+            "yarn_beta_slow",
+            "yarn_orig_ctx",
+            "type_k",
+            "type_v",
+            "flash_attn_type",
+            "offload_kqv",
+            "swa_full",
+        )
+        effective_context = {
+            name: str(getattr(context_params, name))
+            for name in context_parameter_names
+            if context_params is not None and hasattr(context_params, name)
+        }
         adapters = [
             str(getattr(adapter, "name", type(adapter).__name__))
             for adapter in getattr(model, "_native_adapters", [])
         ]
+        lora = {
+            "path": str(getattr(instance, "lora_path", "") or ""),
+            "base": str(getattr(instance, "lora_base", "") or ""),
+            "scale": str(getattr(instance, "lora_scale", "") or ""),
+        }
         fingerprint_data = {
             "model_path": cache_key[0],
             "model_size": cache_key[1],
@@ -330,13 +378,17 @@ class RuntimeContextStore:
             "chat_template_sha256": hashlib.sha256(
                 (info.chat_template or "").encode("utf-8")
             ).hexdigest(),
+            "tokenizer_type": tokenizer_type,
+            "tokenizer_vocab_sha256": tokenizer_vocab_sha256,
             "llama_cpp_python": llama_version,
             "n_ctx": int(config.n_ctx),
             "kv_cache_type_k": str(config.kv_cache_type_k),
             "kv_cache_type_v": str(config.kv_cache_type_v),
             "flash_attn": bool(config.flash_attn),
+            "effective_context": effective_context,
             "rope_metadata": rope_metadata,
             "native_adapters": adapters,
+            "lora": lora,
             "mmproj_path": str(config.mmproj_path or ""),
         }
         fingerprint = hashlib.sha256(
@@ -363,6 +415,7 @@ class RuntimeContextStore:
                 item for item in self._contexts.values()
                 if item.snapshot is not None
                 and item.context_id not in {active_context_id, target_context_id}
+                and not self._context_is_locked(item.context_id)
             ),
             key=lambda item: item.last_access,
         )
@@ -397,6 +450,7 @@ class RuntimeContextStore:
             return
         active = self._contexts.get(active_id)
         if active is None:
+            model.clear_kv_cache()
             self._active_context_id = None
             return
 
@@ -474,6 +528,7 @@ class RuntimeContextStore:
             )
 
             restored = False
+            restore_failed = False
             note = "No compatible RAM snapshot; the next full rendered prompt will rebuild the context"
             if target.snapshot is not None:
                 expected_fingerprint = self._model_fingerprint(model)
@@ -491,6 +546,7 @@ class RuntimeContextStore:
                         target.status = "rebuild_required"
                         target.restore_note = "Snapshot restore failed; rebuilding from context messages"
                         note = target.restore_note
+                        restore_failed = True
                     else:
                         self._discard_snapshot_locked(target)
                         restored = True
@@ -499,9 +555,11 @@ class RuntimeContextStore:
                         note = "Restored compatible llama.cpp state from host RAM"
 
             if not restored:
-                # The previous active context has already been safely saved
-                # and the KV sequence cleared. Ensure no residual state remains.
-                model.clear_kv_cache()
+                # Saving a previous active context already cleared the live
+                # sequence. A failed load is the only branch that may have
+                # partially modified the target sequence and needs another clear.
+                if restore_failed:
+                    model.clear_kv_cache()
                 target.status = "rebuild_required"
                 target.restore_note = note
 

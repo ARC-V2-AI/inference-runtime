@@ -297,7 +297,7 @@ Use the returned `ctx-...` ID. Send only the new user message:
       -H 'X-ARC-Context-ID: ctx-RETURNED_ID' \
       -d '{"messages":[{"role":"user","content":"Explain KV caching."}],"max_tokens":512}'
 
-When `X-ARC-Context-ID` is present, `messages` means **new messages since the previous successful turn**, not the full transcript. The Runtime prepends its bounded context messages, renders the complete prompt with the model's actual chat template, and relies on llama.cpp's token-prefix matching to reuse an unchanged prompt/KV prefix. The assistant response is added to the retained context by the Runtime. Do not send that assistant response again on the next request.
+When `X-ARC-Context-ID` is present, `messages` means **new messages since the previous successful turn**, not the full transcript. The Runtime prepends its bounded context messages, renders the complete prompt with the model's actual chat template, and relies on llama.cpp's token-prefix matching to reuse an unchanged prompt/KV prefix. The assistant response is added to the retained context by the Runtime. Do not send that assistant response again on the next request. After a context contains messages, the Runtime accepts only new `user` and `tool` messages in a delta; resending `assistant` or `system` messages returns HTTP 409. Create a new context to change trusted instructions or rebuild the prompt.
 
 Retained contexts are currently text-only. Context creation and chat requests containing image, audio or video parts return HTTP 409; use the stateless chat endpoint for multimodal turns until the snapshot/restore path has been validated with the native media handlers.
 
@@ -319,7 +319,7 @@ All lifecycle endpoints require the owning `X-ARC-Client-ID`. Chat requests use 
 
 Context state is process-local and stored in host RAM, not in GPU VRAM or on disk. The default snapshot budget is 2 GiB for all contexts; the registry allows at most 64 contexts, retains each context's current message representation up to 16 MiB, and expires inactive contexts after one hour when the registry is next accessed. Snapshot eviction uses least-recently-used ordering. The model weights and preallocated KV buffers stay loaded; clearing a sequence makes its positions reusable but does not promise that `nvidia-smi` reports less allocated VRAM.
 
-Before a snapshot is accepted, the Runtime records compatibility metadata for the model file identity, model metadata, chat-template hash, llama-cpp-python version, context/KV configuration, RoPE metadata and registered adapters. Restores with a different fingerprint are rejected and fall back to prompt reconstruction. The Python-side llama.cpp score matrix is reduced to its final row in the host snapshot; the binding forces a fresh token evaluation after restore, avoiding a large duplicate score matrix per client. When the installed binding exposes the native state-size query, the Runtime checks the estimated snapshot size before allocating the serialized state buffer.
+Before a snapshot is accepted, the Runtime records compatibility metadata for the model file identity, GGUF metadata and tokenizer-vocabulary signature, tokenizer implementation, chat-template hash, llama-cpp-python version, effective context/KV/RoPE parameters, LoRA configuration and registered adapters. Restores with a different fingerprint are rejected and fall back to prompt reconstruction. The Python-side llama.cpp score matrix is reduced to its final row in the host snapshot; the binding forces a fresh token evaluation after restore, avoiding a large duplicate score matrix per client. When the installed binding exposes the native state-size query, the Runtime checks the estimated snapshot size before allocating the serialized state buffer.
 
 If a snapshot cannot be created or the RAM budget cannot accommodate it, the Runtime does not clear the currently active sequence. The request that would cause the switch fails with HTTP 507, leaving the active context usable. If a snapshot is incompatible or fails to load, its binary copy is discarded and the next request rebuilds from that context's bounded messages. If the Runtime process restarts, all context IDs and snapshots are lost: the Client must create a new context from its own archive, summary and recent messages.
 
@@ -749,7 +749,7 @@ The configured model path must point to an existing GGUF file.
 | `ARC_RUNTIME_CONTEXT_SAFETY_MARGIN` |    `16` | Reserved safety margin in context tokens             |
 | `ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES` | `2147483648` | Maximum total host-RAM snapshot storage (2 GiB) |
 | `ARC_RUNTIME_CONTEXT_IDLE_TTL_S` | `3600` | Expire inactive contexts after this many seconds when accessed (minimum 60) |
-| `ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES` | `16777216` | Maximum serialized prompt-message state per context (16 MiB) |
+| `ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES` | `16777216` | Maximum serialized prompt-message state per context (16 MiB; minimum 1,024 bytes) |
 | `ARC_RUNTIME_MAX_OUTPUT_TOKENS`     |  `3072` | Default generation budget for ordinary output        |
 | `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS`  |  `4096` | Default generation budget for tool-enabled requests  |
 

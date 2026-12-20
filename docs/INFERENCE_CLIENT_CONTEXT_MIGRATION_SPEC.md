@@ -113,7 +113,7 @@ Example sequence:
 5. The Client stores the same assistant response in its own durable transcript.
 6. On the next user turn, the Client sends only the new user message.
 
-Do not resend the system prompt, earlier user messages or prior assistant responses on every call.
+Do not resend the system prompt, earlier user messages or prior assistant responses on every call. Once a context contains messages, the Runtime enforces this contract: only new user/tool messages are accepted; a later system or assistant message is rejected with HTTP 409. Seed system instructions and any assistant history during context creation/rehydration, not as a later delta.
 
 ### Tool-call cycles
 
@@ -167,7 +167,7 @@ The Runtime branch currently uses these defaults:
 
 Snapshots use process RAM only in this implementation. They are not written to disk and do not survive a Runtime process restart. Snapshot storage uses LRU eviction. If a binary snapshot is evicted or rejected as incompatible, the retained messages remain available for reconstruction until that context itself expires or is released.
 
-The snapshot fingerprint includes model file identity metadata, GGUF model metadata, chat-template hash, llama-cpp-python version, context/KV configuration, RoPE metadata and adapter information. A mismatch prevents binary restore. The next request rebuilds from the retained messages.
+The snapshot fingerprint includes model file identity metadata, GGUF model metadata, tokenizer-vocabulary signature and implementation, chat-template hash, llama-cpp-python version, effective context/KV/RoPE configuration, LoRA metadata and adapter information. A mismatch prevents binary restore. The next request rebuilds from the retained messages.
 
 If saving the currently active context fails, or the configured RAM snapshot budget cannot accommodate it, the Runtime must not clear that active sequence. A non-streaming lifecycle operation reports a capacity error (HTTP 507). For a streaming chat request, a failure that occurs after HTTP SSE headers have been sent can only terminate the stream and emit a correlated request_failed ARC event; the Client must treat this as an unsuccessful turn and reconcile from its own archive rather than blindly retrying the delta.
 
