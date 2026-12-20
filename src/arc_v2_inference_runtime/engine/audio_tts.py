@@ -108,7 +108,7 @@ class MoonshineTTSProvider:
             "active_voice": self._active_voice,
             "active_provider": self._active_provider,
             "loaded": self._tts is not None,
-            "device_policy": "cpu",
+            "device_policy": "local-provider-default",
         }
 
     def _new_synthesizer(self, language: str, voice: str | None) -> Any:
@@ -252,9 +252,7 @@ class MoonshineTTSProvider:
                 except Exception as fallback_error:
                     raise RuntimeError(f"Piper speech streaming failed: {fallback_error}") from fallback_error
 
-            chunks = (first, *())  # keep the first item separate from the streaming iterator
-            for chunk in chunks:
-                yield self._normalize_stream_chunk(chunk)
+            yield self._normalize_stream_chunk(first)
             for chunk in iterator:
                 yield self._normalize_stream_chunk(chunk)
 
