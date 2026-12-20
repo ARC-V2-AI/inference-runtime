@@ -464,7 +464,7 @@ Inline `data:` URLs are supported by default. Remote media URL fetching is disab
 
 ## Speech Output (TTS)
 
-The Runtime exposes local speech synthesis independently from chat generation. Moonshine Voice is loaded lazily on the first synthesis request and retains only the active language/voice synthesizer. The API returns WAV audio; the provider runs locally and can select a Piper voice from Moonshine's bundled voice catalogue when the primary voice cannot be loaded or synthesized.
+The Runtime exposes local speech synthesis independently from chat generation. Moonshine Voice is loaded lazily on the first synthesis request and retains only the active language/voice synthesizer. The API returns WAV audio by default, or JSONL packets with PCM16 chunks when `stream: true`. The provider runs locally and can select a Piper voice from Moonshine's bundled voice catalogue when the primary voice cannot be loaded or synthesized.
 
 ```bash
 curl http://127.0.0.1:7842/v1/audio/speech \\
@@ -479,7 +479,9 @@ curl http://127.0.0.1:7842/v1/audio/speech \\
 
 The optional `voice` field selects a Moonshine voice identifier. Use `GET /v1/runtime/audio/providers` to inspect available languages, the active TTS voice, whether a synthesizer is loaded, and STT status. The TTS request accepts a specific language/locale; mixed-language text should be split into language segments by the SDK and synthesized sequentially.
 
-The TTS provider is lazy and does not reserve GPU memory for the main inference model. It keeps one synthesizer loaded at a time; switching language or voice replaces the previous synthesizer. The Piper fallback is selected from the Piper voices exposed by Moonshine Voice, avoiding a second standalone TTS runtime.
+For chunked output, send `"stream": true` and `"response_format": "pcm"`. The response is `application/x-ndjson`; each line contains an `audio_chunk` packet with base64-encoded mono PCM16 samples, sample rate, provider, voice, sequence number and the text associated with that chunk. Mid-stream failures are sent as an `error` packet.
+
+The TTS provider is lazy and retains one synthesizer at a time; switching language or voice replaces the previous synthesizer. Runtime does not allocate a separate CUDA model for TTS; device selection remains with the local Moonshine provider. The Piper fallback is selected from the Piper voices exposed by Moonshine Voice, avoiding a second standalone TTS runtime.
 
 ## Runtime Content Processing
 
