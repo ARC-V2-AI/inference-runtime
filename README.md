@@ -17,6 +17,7 @@ It is designed to run as an ARC-managed service. Applications and other ARC serv
 - [Retained Contexts and KV Snapshots](#retained-contexts-and-kv-snapshots)
 - [Streaming and Tool Calls](#streaming-and-tool-calls)
 - [Multimodal Inputs](#multimodal-inputs)
+- [Speech Output (TTS)](#speech-output-tts)
 - [Runtime Content Processing](#runtime-content-processing)
 - [Runtime Events and Tool-Code Validation](#runtime-events-and-tool-code-validation)
 - [Configuration](#configuration)
@@ -43,7 +44,8 @@ Its responsibilities include:
 - Streaming text, reasoning, and native tool-call events.
 - Native image input through llama.cpp multimodal chat handlers when a compatible projector is configured.
 - Native audio/video input through explicitly registered backend adapters.
-- Moonshine CPU speech-to-text fallback when the active backend has no native audio input.
+- Moonshine Voice local speech-to-text fallback when the active backend has no native audio input.
+- Local Moonshine Voice text-to-speech with Piper voice fallback; speech synthesis is independent from the main chat-model GPU path.
 - Timestamped FFmpeg frame extraction for video when native video input is unavailable.
 - Deterministic content normalization, deduplication, and extractive compression primitives.
 - Model and runtime resource monitoring.
@@ -190,6 +192,7 @@ All inference endpoints are available under `/v1`.
 | POST   | `/chat/completions`     | Chat inference, streaming, and tool calls                        |
 | POST   | `/completions`          | Text completion                                                  |
 | POST   | `/embeddings`           | Generate embeddings                                              |
+| POST   | `/audio/speech`         | Synthesize text to WAV audio (Moonshine TTS / Piper voice fallback) |
 | POST   | `/tokenize`             | Token counts and optional token IDs                              |
 | POST   | `/context/inspect`      | Inspect the rendered prompt and context budget                   |
 | POST   | `/content/process`      | Normalize and process inline text or bounded document uploads   |
@@ -203,9 +206,10 @@ All inference endpoints are available under `/v1`.
 | GET    | `/runtime/events/status` | Event history, subscriber and dropped-event diagnostics          |
 | POST   | `/runtime/tool-code/validate` | Static validation and deterministic repair of Python tool programs |
 | GET    | `/runtime/capabilities` | Active model, native and fallback modalities                     |
+| GET    | `/runtime/audio/providers` | STT and TTS provider availability and loaded-model status     |
 | GET    | `/model`                | Active model metadata and capabilities                           |
 | GET    | `/models`               | Model listing                                                    |
-| GET    | `/runtime/status`       | Runtime, queue, KV and audio-STT status                          |
+| GET    | `/runtime/status`       | Runtime, queue, KV, STT and TTS status                            |
 | GET    | `/runtime/version`      | Loaded API source path and OpenAI route-registration diagnostics |
 | GET    | `/runtime/memory`       | Process RAM and NVIDIA GPU memory                                |
 | POST   | `/runtime/cache/clear`  | Clear the active KV sequence contents                            |
@@ -457,6 +461,27 @@ The adapter must actually process the declared modality. A metadata declaration 
 ### Media URL security
 
 Inline `data:` URLs are supported by default. Remote media URL fetching is disabled by default; enable `ARC_RUNTIME_ALLOW_REMOTE_MEDIA=true` only when the runtime is used in a trusted environment. The runtime accepts HTTPS only for remote media, rejects redirects, blocks private/reserved IP resolutions, and enforces byte limits. The safest integration for local ARC applications is to upload media through the client and submit bounded inline data or a trusted asset reference supported by a future client/runtime asset API.
+
+## Speech Output (TTS)
+
+The Runtime exposes local speech synthesis independently from chat generation. Moonshine Voice is loaded lazily on the first synthesis request and retains only the active language/voice synthesizer. The API returns WAV audio by default, or JSONL packets with PCM16 chunks when `stream: true`. The provider runs locally and can select a Piper voice from Moonshine's bundled voice catalogue when the primary voice cannot be loaded or synthesized.
+
+```bash
+curl http://127.0.0.1:7842/v1/audio/speech \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "input": "Hallo! This is ARC speaking.",
+    "language": "de",
+    "response_format": "wav"
+  }' \\
+  --output arc-response.wav
+```
+
+The optional `voice` field selects a Moonshine voice identifier. Use `GET /v1/runtime/audio/providers` to inspect available languages, the active TTS voice, whether a synthesizer is loaded, and STT status. The TTS request accepts a specific language/locale; mixed-language text should be split into language segments by the SDK and synthesized sequentially.
+
+For chunked output, send `"stream": true` and `"response_format": "pcm"`. The response is `application/x-ndjson`; each line contains an `audio_chunk` packet with base64-encoded mono PCM16 samples, sample rate, provider, voice, sequence number and the text associated with that chunk. Mid-stream failures are sent as an `error` packet.
+
+The TTS provider is lazy and retains one synthesizer at a time; switching language or voice replaces the previous synthesizer. Runtime does not allocate a separate CUDA model for TTS; device selection remains with the local Moonshine provider. The Piper fallback is selected from the Piper voices exposed by Moonshine Voice, avoiding a second standalone TTS runtime.
 
 ## Runtime Content Processing
 

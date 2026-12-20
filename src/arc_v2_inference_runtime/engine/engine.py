@@ -41,6 +41,7 @@ from arc_v2_inference_runtime.engine.agentic_parsing import (
     ToolCallFragment,
 )
 from arc_v2_inference_runtime.engine.audio import MoonshineAudioFallback
+from arc_v2_inference_runtime.engine.audio_tts import MoonshineTTSProvider
 from arc_v2_inference_runtime.engine.chat_compat import (
     create_chat_completion_compatible,
 )
@@ -175,6 +176,7 @@ class Engine:
             model_cache_path=config.audio_model_cache_path,
             auto_download=config.audio_auto_download,
         )
+        self._audio_tts = MoonshineTTSProvider(default_language=config.audio_language)
 
         if config.debug_trace:
             logger.setLevel(logging.DEBUG)
@@ -223,6 +225,10 @@ class Engine:
     @property
     def audio_fallback(self) -> MoonshineAudioFallback:
         return self._audio_fallback
+
+    @property
+    def audio_tts(self) -> MoonshineTTSProvider:
+        return self._audio_tts
 
     @property
     def embedding_model_name(self) -> str:
@@ -502,6 +508,7 @@ class Engine:
             "queue": self._queue.status(),
             "contexts": self._contexts.snapshot_status(),
             "audio_stt": self._audio_fallback.status(),
+            "audio_tts": self._audio_tts.status(),
             "embedding_model": {
                 "loaded": self._embedding_model is not None,
                 "name": self.embedding_model_name,
@@ -632,6 +639,10 @@ class Engine:
             self._audio_fallback.close()
         except Exception:
             logger.debug("Moonshine transcriber close failed", exc_info=True)
+        try:
+            self._audio_tts.close()
+        except Exception:
+            logger.debug("Moonshine TTS close failed", exc_info=True)
 
     async def unload(self) -> None:
         """Compatibility alias for callers using the old engine lifecycle."""

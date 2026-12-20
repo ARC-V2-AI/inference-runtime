@@ -79,6 +79,17 @@ class InputAudio(BaseModel):
     language: str | None = None
 
 
+class AudioSpeechRequest(BaseModel):
+    """Text-to-speech request; audio is synthesized locally by the Runtime."""
+
+    model_config = ConfigDict(extra="forbid")
+    input: str = Field(min_length=1, max_length=20_000)
+    language: str | None = None
+    voice: str | None = None
+    response_format: Literal["wav", "pcm"] = "wav"
+    stream: bool = False
+
+
 class InputAudioContentPart(BaseModel):
     model_config = ConfigDict(extra="allow")
     type: Literal["input_audio"]
