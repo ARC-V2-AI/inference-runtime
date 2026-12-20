@@ -24,6 +24,7 @@ from arc_v2_inference_runtime.types import (
     ChatMessage,
     ChatRequest,
     CompletionRequest,
+    AudioSpeechRequest,
     ContentProcessRequest,
     ContentProcessResponse,
     EmbeddingData,
@@ -992,6 +993,65 @@ async def completions(req: CompletionRequest, request: Request, response: Respon
     }
 
 
+@app.post(version_string("/audio/speech"))
+async def audio_speech(req: AudioSpeechRequest, request: Request):
+    """Synthesize local speech to WAV without using the chat model GPU."""
+    engine = _get_engine(request)
+    request_id = _request_id(request)
+    _publish_request_event(
+        _event_hub(request), request, request_id, "speech_synthesis_started",
+        stage="speech", status="running", message="Local TTS synthesis started",
+    )
+    try:
+        samples, sample_rate, provider, voice = await asyncio.to_thread(
+            engine.audio_tts.synthesize,
+            req.input,
+            language=req.language,
+            voice=req.voice,
+        )
+        from arc_v2_inference_runtime.engine.audio_tts import encode_wav
+        payload = encode_wav(samples, sample_rate)
+    except ValueError as exc:
+        _publish_request_event(
+            _event_hub(request), request, request_id, "speech_synthesis_failed",
+            stage="speech", status="failed", message=str(exc)[:240],
+        )
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.exception("Local TTS synthesis failed")
+        _publish_request_event(
+            _event_hub(request), request, request_id, "speech_synthesis_failed",
+            stage="speech", status="failed", message=type(exc).__name__,
+        )
+        raise HTTPException(status_code=503, detail=f"Local speech synthesis failed: {exc}") from exc
+
+    _publish_request_event(
+        _event_hub(request), request, request_id, "speech_synthesis_completed",
+        stage="speech", status="completed", message="Local TTS synthesis completed",
+        details={"provider": provider, "voice": voice, "sample_rate": sample_rate,
+                 "audio_bytes": len(payload)},
+    )
+    return Response(
+        content=payload,
+        media_type="audio/wav",
+        headers={
+            "X-ARC-Request-ID": request_id,
+            "X-ARC-Speech-Provider": provider,
+            "X-ARC-Speech-Voice": voice,
+            "X-ARC-Sample-Rate": str(sample_rate),
+        },
+    )
+
+
+@app.get(version_string("/runtime/audio/providers"))
+async def runtime_audio_providers(request: Request):
+    engine = _get_engine(request)
+    return {
+        "stt": engine.audio_fallback.status(),
+        "tts": engine.audio_tts.status(),
+    }
+
+
 @app.post(version_string("/embeddings"))
 async def embeddings(req: EmbeddingRequest, request: Request):
     engine = _get_engine(request)
@@ -1116,6 +1176,7 @@ async def runtime_capabilities(request: Request):
         ),
         "moonshine_configured": engine.audio_fallback.configured,
         "audio_stt": engine.audio_fallback.status(),
+        "audio_tts": engine.audio_tts.status(),
         "runtime_features": {
             "event_channel": True,
             "event_subscriber_limit": _event_hub(request).max_subscribers,
