@@ -1,1 +1,2051 @@
-{"openapi":"3.1.0","info":{"title":"FastAPI","version":"0.1.0"},"paths":{"/v1":{"get":{"summary":"Api Root","operationId":"api_root_v1_get","responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}}}}},"/v1/runtime/version":{"get":{"summary":"Runtime Version","description":"Expose the loaded source path and key routes for deployment diagnostics.","operationId":"runtime_version_v1_runtime_version_get","responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}}}}},"/v1/chat/completions":{"post":{"summary":"Chat Completions","operationId":"chat_completions_v1_chat_completions_post","requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ChatRequest"}}},"required":true},"responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}},"422":{"description":"Validation Error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/HTTPValidationError"}}}}}}},"/v1/completions":{"post":{"summary":"Completions","operationId":"completions_v1_completions_post","requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/CompletionRequest"}}},"required":true},"responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}},"422":{"description":"Validation Error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/HTTPValidationError"}}}}}}},"/v1/embeddings":{"post":{"summary":"Embeddings","operationId":"embeddings_v1_embeddings_post","requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/EmbeddingRequest"}}},"required":true},"responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}},"422":{"description":"Validation Error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/HTTPValidationError"}}}}}}},"/v1/tokenize":{"post":{"summary":"Tokenize","operationId":"tokenize_v1_tokenize_post","requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/TokenizeRequest"}}},"required":true},"responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}},"422":{"description":"Validation Error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/HTTPValidationError"}}}}}}},"/v1/context/inspect":{"post":{"summary":"Inspect Context","operationId":"inspect_context_v1_context_inspect_post","requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ChatRequest"}}},"required":true},"responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}},"422":{"description":"Validation Error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/HTTPValidationError"}}}}}}},"/v1/content/process":{"post":{"summary":"Content Process","description":"Run deterministic normalization/deduplication/extractive processing.\n\nThis endpoint does not perform semantic LLM compression or AST-based code\nrewriting; those remain client-side features.","operationId":"content_process_v1_content_process_post","requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ContentProcessRequest"}}},"required":true},"responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}},"422":{"description":"Validation Error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/HTTPValidationError"}}}}}}},"/v1/runtime/capabilities":{"get":{"summary":"Runtime Capabilities","operationId":"runtime_capabilities_v1_runtime_capabilities_get","responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}}}}},"/v1/runtime/status":{"get":{"summary":"Runtime Status","operationId":"runtime_status_v1_runtime_status_get","responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}}}}},"/v1/runtime/memory":{"get":{"summary":"Runtime Memory","operationId":"runtime_memory_v1_runtime_memory_get","responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}}}}},"/v1/runtime/cache/clear":{"post":{"summary":"Clear Runtime Cache","operationId":"clear_runtime_cache_v1_runtime_cache_clear_post","responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}}}}},"/v1/models":{"get":{"summary":"Models","operationId":"models_v1_models_get","responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}}}}},"/v1/model":{"get":{"summary":"Model","operationId":"model_v1_model_get","responses":{"200":{"description":"Successful Response","content":{"application/json":{"schema":{}}}}}}}},"components":{"schemas":{"AudioURL":{"properties":{"url":{"type":"string","title":"Url"},"format":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Format"},"language":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Language"}},"additionalProperties":true,"type":"object","required":["url"],"title":"AudioURL"},"AudioURLContentPart":{"properties":{"type":{"type":"string","const":"audio_url","title":"Type"},"audio_url":{"anyOf":[{"$ref":"#/components/schemas/AudioURL"},{"type":"string"}],"title":"Audio Url"}},"additionalProperties":true,"type":"object","required":["type","audio_url"],"title":"AudioURLContentPart"},"ChatMessage":{"properties":{"role":{"type":"string","enum":["system","user","assistant","tool"],"title":"Role"},"content":{"anyOf":[{"type":"string"},{"items":{"oneOf":[{"$ref":"#/components/schemas/TextContentPart"},{"$ref":"#/components/schemas/ImageURLContentPart"},{"$ref":"#/components/schemas/InputAudioContentPart"},{"$ref":"#/components/schemas/AudioURLContentPart"},{"$ref":"#/components/schemas/VideoURLContentPart"}],"discriminator":{"propertyName":"type","mapping":{"audio_url":"#/components/schemas/AudioURLContentPart","image_url":"#/components/schemas/ImageURLContentPart","input_audio":"#/components/schemas/InputAudioContentPart","text":"#/components/schemas/TextContentPart","video_url":"#/components/schemas/VideoURLContentPart"}}},"type":"array"},{"type":"null"}],"title":"Content"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Name"},"tool_call_id":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Tool Call Id"},"reasoning_content":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Reasoning Content"},"audio":{"anyOf":[{"additionalProperties":true,"type":"object"},{"type":"null"}],"title":"Audio"},"audio_transcript":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Audio Transcript"},"tool_calls":{"anyOf":[{"items":{"$ref":"#/components/schemas/ToolCall"},"type":"array"},{"type":"null"}],"title":"Tool Calls"}},"additionalProperties":true,"type":"object","required":["role"],"title":"ChatMessage"},"ChatRequest":{"properties":{"max_output_tokens":{"anyOf":[{"type":"integer","minimum":1.0},{"type":"null"}],"title":"Max Output Tokens"},"model":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Model"},"stream":{"type":"boolean","title":"Stream","default":false},"temperature":{"anyOf":[{"type":"number","minimum":0.0},{"type":"null"}],"title":"Temperature"},"top_p":{"anyOf":[{"type":"number","maximum":1.0,"exclusiveMinimum":0.0},{"type":"null"}],"title":"Top P"},"top_k":{"anyOf":[{"type":"integer","minimum":1.0},{"type":"null"}],"title":"Top K"},"min_p":{"anyOf":[{"type":"number","maximum":1.0,"minimum":0.0},{"type":"null"}],"title":"Min P"},"stop":{"items":{"type":"string"},"type":"array","title":"Stop"},"response_format":{"anyOf":[{"additionalProperties":true,"type":"object"},{"type":"null"}],"title":"Response Format"},"metadata":{"additionalProperties":true,"type":"object","title":"Metadata"},"context_limit":{"anyOf":[{"type":"integer","minimum":256.0},{"type":"null"}],"title":"Context Limit"},"context_overflow":{"type":"string","enum":["reject","truncate"],"title":"Context Overflow","default":"truncate"},"messages":{"items":{"$ref":"#/components/schemas/ChatMessage"},"type":"array","minItems":1,"title":"Messages"},"tools":{"items":{"$ref":"#/components/schemas/Tool"},"type":"array","title":"Tools"},"max_tool_call_tokens":{"anyOf":[{"type":"integer","minimum":1.0},{"type":"null"}],"title":"Max Tool Call Tokens"},"tool_choice":{"anyOf":[{"type":"string","enum":["auto","none","required"]},{"$ref":"#/components/schemas/NamedToolChoice"},{"type":"null"}],"title":"Tool Choice"},"reasoning_effort":{"type":"string","enum":["auto","none","on"],"title":"Reasoning Effort","default":"none"}},"type":"object","required":["messages"],"title":"ChatRequest"},"CompletionRequest":{"properties":{"max_output_tokens":{"anyOf":[{"type":"integer","minimum":1.0},{"type":"null"}],"title":"Max Output Tokens"},"model":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Model"},"stream":{"type":"boolean","title":"Stream","default":false},"temperature":{"anyOf":[{"type":"number","minimum":0.0},{"type":"null"}],"title":"Temperature"},"top_p":{"anyOf":[{"type":"number","maximum":1.0,"exclusiveMinimum":0.0},{"type":"null"}],"title":"Top P"},"top_k":{"anyOf":[{"type":"integer","minimum":1.0},{"type":"null"}],"title":"Top K"},"min_p":{"anyOf":[{"type":"number","maximum":1.0,"minimum":0.0},{"type":"null"}],"title":"Min P"},"stop":{"items":{"type":"string"},"type":"array","title":"Stop"},"response_format":{"anyOf":[{"additionalProperties":true,"type":"object"},{"type":"null"}],"title":"Response Format"},"metadata":{"additionalProperties":true,"type":"object","title":"Metadata"},"context_limit":{"anyOf":[{"type":"integer","minimum":256.0},{"type":"null"}],"title":"Context Limit"},"context_overflow":{"type":"string","enum":["reject","truncate"],"title":"Context Overflow","default":"truncate"},"prompt":{"type":"string","title":"Prompt"}},"type":"object","required":["prompt"],"title":"CompletionRequest"},"ContentProcessRequest":{"properties":{"content":{"type":"string","title":"Content"},"content_type":{"type":"string","enum":["text","markdown","json","code"],"title":"Content Type","default":"text"},"profile":{"type":"string","enum":["general","agent","code","structured"],"title":"Profile","default":"general"},"compression_level":{"type":"integer","maximum":5.0,"minimum":0.0,"title":"Compression Level","default":0},"query":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Query"}},"type":"object","required":["content"],"title":"ContentProcessRequest","description":"Deterministic runtime-side content preparation.\n\nSemantic document compression and AST-aware code processing remain\nclient-side responsibilities; this endpoint provides safe, repeatable\nnormalization, deduplication and extractive filtering primitives."},"EmbeddingRequest":{"properties":{"input":{"anyOf":[{"type":"string"},{"items":{"type":"string"},"type":"array"}],"title":"Input"},"input_type":{"type":"string","enum":["raw","query","document"],"title":"Input Type","default":"raw"},"instruction":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Instruction"},"metadata":{"additionalProperties":true,"type":"object","title":"Metadata"}},"type":"object","required":["input"],"title":"EmbeddingRequest"},"HTTPValidationError":{"properties":{"detail":{"items":{"$ref":"#/components/schemas/ValidationError"},"type":"array","title":"Detail"}},"type":"object","title":"HTTPValidationError"},"ImageURL":{"properties":{"url":{"type":"string","title":"Url"},"detail":{"anyOf":[{"type":"string","enum":["auto","low","high"]},{"type":"null"}],"title":"Detail"}},"additionalProperties":true,"type":"object","required":["url"],"title":"ImageURL"},"ImageURLContentPart":{"properties":{"type":{"type":"string","const":"image_url","title":"Type"},"image_url":{"anyOf":[{"$ref":"#/components/schemas/ImageURL"},{"type":"string"}],"title":"Image Url"}},"additionalProperties":true,"type":"object","required":["type","image_url"],"title":"ImageURLContentPart"},"InputAudio":{"properties":{"data":{"type":"string","title":"Data"},"format":{"type":"string","title":"Format","default":"wav"},"language":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Language"}},"additionalProperties":true,"type":"object","required":["data"],"title":"InputAudio"},"InputAudioContentPart":{"properties":{"type":{"type":"string","const":"input_audio","title":"Type"},"input_audio":{"$ref":"#/components/schemas/InputAudio"}},"additionalProperties":true,"type":"object","required":["type","input_audio"],"title":"InputAudioContentPart"},"NamedToolChoice":{"properties":{"type":{"type":"string","const":"function","title":"Type","default":"function"},"function":{"$ref":"#/components/schemas/ToolChoiceFunction"}},"type":"object","required":["function"],"title":"NamedToolChoice"},"TextContentPart":{"properties":{"type":{"type":"string","const":"text","title":"Type"},"text":{"type":"string","title":"Text"}},"additionalProperties":true,"type":"object","required":["type","text"],"title":"TextContentPart"},"TokenizeRequest":{"properties":{"input":{"anyOf":[{"type":"string"},{"items":{"type":"string"},"type":"array"}],"title":"Input"},"include_tokens":{"type":"boolean","title":"Include Tokens","default":false},"add_bos":{"type":"boolean","title":"Add Bos","default":false},"special":{"type":"boolean","title":"Special","default":true}},"type":"object","required":["input"],"title":"TokenizeRequest"},"Tool":{"properties":{"type":{"type":"string","const":"function","title":"Type","default":"function"},"function":{"$ref":"#/components/schemas/ToolFunction"}},"type":"object","required":["function"],"title":"Tool"},"ToolCall":{"properties":{"id":{"type":"string","title":"Id"},"type":{"type":"string","const":"function","title":"Type","default":"function"},"function":{"$ref":"#/components/schemas/ToolCallFunction"}},"type":"object","required":["id","function"],"title":"ToolCall"},"ToolCallFunction":{"properties":{"name":{"type":"string","title":"Name"},"arguments":{"type":"string","title":"Arguments"}},"type":"object","required":["name","arguments"],"title":"ToolCallFunction"},"ToolChoiceFunction":{"properties":{"name":{"type":"string","title":"Name"}},"type":"object","required":["name"],"title":"ToolChoiceFunction"},"ToolFunction":{"properties":{"name":{"type":"string","title":"Name"},"description":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Description"},"parameters":{"additionalProperties":true,"type":"object","title":"Parameters"}},"type":"object","required":["name"],"title":"ToolFunction"},"ValidationError":{"properties":{"loc":{"items":{"anyOf":[{"type":"string"},{"type":"integer"}]},"type":"array","title":"Location"},"msg":{"type":"string","title":"Message"},"type":{"type":"string","title":"Error Type"},"input":{"title":"Input"},"ctx":{"type":"object","title":"Context"}},"type":"object","required":["loc","msg","type"],"title":"ValidationError"},"VideoURL":{"properties":{"url":{"type":"string","title":"Url"},"fps":{"type":"number","maximum":2.0,"exclusiveMinimum":0.0,"title":"Fps","default":1.0},"max_frames":{"type":"integer","maximum":32.0,"minimum":1.0,"title":"Max Frames","default":8},"language":{"anyOf":[{"type":"string"},{"type":"null"}],"title":"Language"}},"additionalProperties":true,"type":"object","required":["url"],"title":"VideoURL"},"VideoURLContentPart":{"properties":{"type":{"type":"string","const":"video_url","title":"Type"},"video_url":{"anyOf":[{"$ref":"#/components/schemas/VideoURL"},{"type":"string"}],"title":"Video Url"}},"additionalProperties":true,"type":"object","required":["type","video_url"],"title":"VideoURLContentPart","description":"ARC extension: a video URL/data URL sampled into timestamped frames."}}}}
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ARC V2 Inference Runtime",
+    "version": "0.3.12"
+  },
+  "paths": {
+    "/v1": {
+      "get": {
+        "summary": "Api Root",
+        "operationId": "api_root_v1_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runtime/version": {
+      "get": {
+        "summary": "Runtime Version",
+        "description": "Expose the loaded source path and key routes for deployment diagnostics.",
+        "operationId": "runtime_version_v1_runtime_version_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "summary": "Chat Completions",
+        "operationId": "chat_completions_v1_chat_completions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "409": {
+            "description": "Invalid retained-context delta or multimodal content used with a text-only retained context"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": false,
+            "description": "Required together with X-ARC-Context-ID when using retained-context delta messages.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-ARC-Context-ID",
+            "in": "header",
+            "required": false,
+            "description": "Opt into retained context mode. When present, request.messages contains only new messages since the previous successful turn.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "description": "When both X-ARC-Client-ID and X-ARC-Context-ID are supplied, request messages are a delta containing only new user/tool messages. This applies to the first retained-context turn too; system/assistant messages must be seeded via POST /v1/runtime/contexts and are rejected in chat deltas. The Runtime prepends retained messages and stores its assistant response. Retained contexts are text-only; image/audio/video requests must use the stateless endpoint."
+      }
+    },
+    "/v1/completions": {
+      "post": {
+        "summary": "Completions",
+        "operationId": "completions_v1_completions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompletionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/embeddings": {
+      "post": {
+        "summary": "Embeddings",
+        "operationId": "embeddings_v1_embeddings_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbeddingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tokenize": {
+      "post": {
+        "summary": "Tokenize",
+        "operationId": "tokenize_v1_tokenize_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenizeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/context/inspect": {
+      "post": {
+        "summary": "Inspect Context",
+        "operationId": "inspect_context_v1_context_inspect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/content/process": {
+      "post": {
+        "summary": "Content Process",
+        "description": "Run deterministic normalization/deduplication/extractive processing.\n\nThis endpoint does not perform semantic LLM compression or AST-based code\nrewriting; those remain client-side features.",
+        "operationId": "content_process_v1_content_process_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContentProcessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Content extraction and deterministic processing result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContentProcessResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runtime/capabilities": {
+      "get": {
+        "summary": "Runtime Capabilities",
+        "operationId": "runtime_capabilities_v1_runtime_capabilities_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runtime/status": {
+      "get": {
+        "summary": "Runtime Status",
+        "operationId": "runtime_status_v1_runtime_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runtime/memory": {
+      "get": {
+        "summary": "Runtime Memory",
+        "operationId": "runtime_memory_v1_runtime_memory_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runtime/cache/clear": {
+      "post": {
+        "summary": "Clear Runtime Cache",
+        "operationId": "clear_runtime_cache_v1_runtime_cache_clear_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "description": "Global administrative clear. Clears the active KV sequence and invalidates all binary context snapshots, while retaining process-local message state for reconstruction. Does not deallocate the preallocated VRAM buffer."
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "summary": "Models",
+        "operationId": "models_v1_models_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/model": {
+      "get": {
+        "summary": "Model",
+        "operationId": "model_v1_model_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runtime/content/processors": {
+      "get": {
+        "summary": "Runtime Content Processors",
+        "description": "Return currently available processors and enforced content limits for this runtime installation.",
+        "operationId": "runtime_content_processors_v1_runtime_content_processors_get",
+        "responses": {
+          "200": {
+            "description": "Available content processor capabilities and limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runtime/events": {
+      "get": {
+        "summary": "Runtime ARC Events",
+        "description": "Separate request-correlated ARC lifecycle stream. This endpoint does not alter OpenAI-compatible streaming responses.",
+        "operationId": "runtime_events_v1_runtime_events_get",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Replay after the request sequence encoded as <request_id>:<sequence>."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-sent ARC lifecycle events",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request correlation identifier"
+          }
+        }
+      }
+    },
+    "/v1/runtime/events/status": {
+      "get": {
+        "summary": "Runtime Event Channel Status",
+        "operationId": "runtime_events_status_v1_runtime_events_status_get",
+        "responses": {
+          "200": {
+            "description": "Bounded event broker statistics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runtime/tool-code/validate": {
+      "post": {
+        "summary": "Validate Python Tool Program",
+        "description": "Statically parse and validate a restricted Python tool program against a client-supplied tool registry. The Runtime never executes the source; execution remains client-only.",
+        "operationId": "validate_tool_program_v1_runtime_tool_code_validate_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolCodeValidationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Static validation result and deterministic repairs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolCodeValidationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid tool registry or request"
+          }
+        }
+      }
+    },
+    "/v1/runtime/contexts": {
+      "post": {
+        "summary": "Create Runtime Context",
+        "description": "Create a process-local retained inference context owned by X-ARC-Client-ID. Messages are bounded prompt state, not a durable conversation archive. Retained contexts are text-only; initial messages containing image/audio/video parts are rejected with HTTP 409.",
+        "operationId": "create_runtime_context_v1_runtime_contexts_post",
+        "parameters": [
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeContextCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid client identifier or request"
+          },
+          "409": {
+            "description": "Retained Runtime contexts currently accept text-only initial messages"
+          },
+          "507": {
+            "description": "Runtime context registry or message-state capacity exceeded"
+          }
+        }
+      }
+    },
+    "/v1/runtime/contexts/{context_id}": {
+      "get": {
+        "summary": "Runtime Context Status",
+        "operationId": "runtime_context_status_v1_runtime_contexts__context_id__get",
+        "parameters": [
+          {
+            "name": "context_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Context not found or not owned by this client"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Release Runtime Context",
+        "description": "Release only the addressed context. Releasing an inactive context does not clear another client's active sequence.",
+        "operationId": "release_runtime_context_v1_runtime_contexts__context_id__delete",
+        "parameters": [
+          {
+            "name": "context_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Context not found or not owned by this client"
+          }
+        }
+      }
+    },
+    "/v1/runtime/contexts/{context_id}/suspend": {
+      "post": {
+        "summary": "Suspend Runtime Context",
+        "description": "Save the active llama.cpp context to a bounded host-RAM snapshot, then release its live KV sequence. Model weights remain loaded.",
+        "operationId": "suspend_runtime_context_v1_runtime_contexts__context_id__suspend_post",
+        "parameters": [
+          {
+            "name": "context_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Context not found or not owned by this client"
+          },
+          "409": {
+            "description": "Context lifecycle conflict"
+          },
+          "507": {
+            "description": "Snapshot could not fit in the configured host-RAM budget; the currently active context remains live"
+          }
+        }
+      }
+    },
+    "/v1/runtime/contexts/{context_id}/resume": {
+      "post": {
+        "summary": "Resume Runtime Context",
+        "description": "Restore a compatible host-RAM snapshot. If absent or incompatible, report reconstruction from retained messages for the next chat request.",
+        "operationId": "resume_runtime_context_v1_runtime_contexts__context_id__resume_post",
+        "parameters": [
+          {
+            "name": "context_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Context not found or not owned by this client"
+          },
+          "409": {
+            "description": "Context lifecycle conflict"
+          },
+          "507": {
+            "description": "Snapshot could not fit in the configured host-RAM budget; the currently active context remains live"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AudioURL": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "format": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Format"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "AudioURL"
+      },
+      "AudioURLContentPart": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "audio_url",
+            "title": "Type"
+          },
+          "audio_url": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AudioURL"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Audio Url"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "type",
+          "audio_url"
+        ],
+        "title": "AudioURLContentPart"
+      },
+      "ChatMessage": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "system",
+              "user",
+              "assistant",
+              "tool"
+            ],
+            "title": "Role"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/TextContentPart"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ImageURLContentPart"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InputAudioContentPart"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AudioURLContentPart"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VideoURLContentPart"
+                    }
+                  ],
+                  "discriminator": {
+                    "propertyName": "type",
+                    "mapping": {
+                      "audio_url": "#/components/schemas/AudioURLContentPart",
+                      "image_url": "#/components/schemas/ImageURLContentPart",
+                      "input_audio": "#/components/schemas/InputAudioContentPart",
+                      "text": "#/components/schemas/TextContentPart",
+                      "video_url": "#/components/schemas/VideoURLContentPart"
+                    }
+                  }
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "tool_call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Call Id"
+          },
+          "reasoning_content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Content"
+          },
+          "audio": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audio"
+          },
+          "audio_transcript": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audio Transcript"
+          },
+          "tool_calls": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ToolCall"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Calls"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "role"
+        ],
+        "title": "ChatMessage"
+      },
+      "ChatRequest": {
+        "properties": {
+          "max_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Output Tokens"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "stream": {
+            "type": "boolean",
+            "title": "Stream",
+            "default": false
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature"
+          },
+          "top_p": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1,
+                "exclusiveMinimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top P"
+          },
+          "top_k": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top K"
+          },
+          "min_p": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1,
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min P"
+          },
+          "stop": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Stop"
+          },
+          "response_format": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Format"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata"
+          },
+          "context_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Limit"
+          },
+          "context_overflow": {
+            "type": "string",
+            "enum": [
+              "reject",
+              "truncate"
+            ],
+            "title": "Context Overflow",
+            "default": "truncate"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Messages"
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/Tool"
+            },
+            "type": "array",
+            "title": "Tools"
+          },
+          "max_tool_call_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Tool Call Tokens"
+          },
+          "tool_choice": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "none",
+                  "required"
+                ]
+              },
+              {
+                "$ref": "#/components/schemas/NamedToolChoice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Choice"
+          },
+          "reasoning_effort": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "none",
+              "on"
+            ],
+            "title": "Reasoning Effort",
+            "default": "none"
+          }
+        },
+        "type": "object",
+        "required": [
+          "messages"
+        ],
+        "title": "ChatRequest"
+      },
+      "CompletionRequest": {
+        "properties": {
+          "max_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Output Tokens"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "stream": {
+            "type": "boolean",
+            "title": "Stream",
+            "default": false
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature"
+          },
+          "top_p": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1,
+                "exclusiveMinimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top P"
+          },
+          "top_k": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top K"
+          },
+          "min_p": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1,
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min P"
+          },
+          "stop": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Stop"
+          },
+          "response_format": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Format"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata"
+          },
+          "context_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Limit"
+          },
+          "context_overflow": {
+            "type": "string",
+            "enum": [
+              "reject",
+              "truncate"
+            ],
+            "title": "Context Overflow",
+            "default": "truncate"
+          },
+          "prompt": {
+            "type": "string",
+            "title": "Prompt"
+          }
+        },
+        "type": "object",
+        "required": [
+          "prompt"
+        ],
+        "title": "CompletionRequest"
+      },
+      "ContentProcessRequest": {
+        "type": "object",
+        "title": "ContentProcessRequest",
+        "description": "Provide exactly one of content or file_base64. File bytes are detected and validated by the Runtime; filename and MIME values are hints only.",
+        "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "file_base64": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Standard base64-encoded file data. Decoded size is limited to 20 MiB."
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "mime_type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "markdown",
+              "json",
+              "code",
+              "csv",
+              "tsv"
+            ],
+            "default": "text"
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "general",
+              "agent",
+              "code",
+              "structured"
+            ],
+            "default": "general"
+          },
+          "compression_level": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 0
+          },
+          "query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "content"
+            ],
+            "not": {
+              "required": [
+                "file_base64"
+              ]
+            }
+          },
+          {
+            "required": [
+              "file_base64"
+            ],
+            "not": {
+              "required": [
+                "content"
+              ]
+            }
+          }
+        ]
+      },
+      "EmbeddingRequest": {
+        "properties": {
+          "input": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "title": "Input"
+          },
+          "input_type": {
+            "type": "string",
+            "enum": [
+              "raw",
+              "query",
+              "document"
+            ],
+            "title": "Input Type",
+            "default": "raw"
+          },
+          "instruction": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instruction"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata"
+          }
+        },
+        "type": "object",
+        "required": [
+          "input"
+        ],
+        "title": "EmbeddingRequest"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "ImageURL": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "low",
+                  "high"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "ImageURL"
+      },
+      "ImageURLContentPart": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "image_url",
+            "title": "Type"
+          },
+          "image_url": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImageURL"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Image Url"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "type",
+          "image_url"
+        ],
+        "title": "ImageURLContentPart"
+      },
+      "InputAudio": {
+        "properties": {
+          "data": {
+            "type": "string",
+            "title": "Data"
+          },
+          "format": {
+            "type": "string",
+            "title": "Format",
+            "default": "wav"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "InputAudio"
+      },
+      "InputAudioContentPart": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "input_audio",
+            "title": "Type"
+          },
+          "input_audio": {
+            "$ref": "#/components/schemas/InputAudio"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "type",
+          "input_audio"
+        ],
+        "title": "InputAudioContentPart"
+      },
+      "NamedToolChoice": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "function",
+            "title": "Type",
+            "default": "function"
+          },
+          "function": {
+            "$ref": "#/components/schemas/ToolChoiceFunction"
+          }
+        },
+        "type": "object",
+        "required": [
+          "function"
+        ],
+        "title": "NamedToolChoice"
+      },
+      "TextContentPart": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "text",
+            "title": "Type"
+          },
+          "text": {
+            "type": "string",
+            "title": "Text"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "type",
+          "text"
+        ],
+        "title": "TextContentPart"
+      },
+      "TokenizeRequest": {
+        "properties": {
+          "input": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "title": "Input"
+          },
+          "include_tokens": {
+            "type": "boolean",
+            "title": "Include Tokens",
+            "default": false
+          },
+          "add_bos": {
+            "type": "boolean",
+            "title": "Add Bos",
+            "default": false
+          },
+          "special": {
+            "type": "boolean",
+            "title": "Special",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "input"
+        ],
+        "title": "TokenizeRequest"
+      },
+      "Tool": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "function",
+            "title": "Type",
+            "default": "function"
+          },
+          "function": {
+            "$ref": "#/components/schemas/ToolFunction"
+          }
+        },
+        "type": "object",
+        "required": [
+          "function"
+        ],
+        "title": "Tool"
+      },
+      "ToolCall": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "type": {
+            "type": "string",
+            "const": "function",
+            "title": "Type",
+            "default": "function"
+          },
+          "function": {
+            "$ref": "#/components/schemas/ToolCallFunction"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "function"
+        ],
+        "title": "ToolCall"
+      },
+      "ToolCallFunction": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "arguments": {
+            "type": "string",
+            "title": "Arguments"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "arguments"
+        ],
+        "title": "ToolCallFunction"
+      },
+      "ToolChoiceFunction": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "ToolChoiceFunction"
+      },
+      "ToolFunction": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "parameters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Parameters"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "ToolFunction"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "VideoURL": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "fps": {
+            "type": "number",
+            "maximum": 2,
+            "exclusiveMinimum": 0,
+            "title": "Fps",
+            "default": 1
+          },
+          "max_frames": {
+            "type": "integer",
+            "maximum": 32,
+            "minimum": 1,
+            "title": "Max Frames",
+            "default": 8
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "title": "VideoURL"
+      },
+      "VideoURLContentPart": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "video_url",
+            "title": "Type"
+          },
+          "video_url": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VideoURL"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Video Url"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "type",
+          "video_url"
+        ],
+        "title": "VideoURLContentPart",
+        "description": "ARC extension: a video URL/data URL sampled into timestamped frames."
+      },
+      "ContentProcessResponse": {
+        "type": "object",
+        "title": "ContentProcessResponse",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "detected_type": {
+            "type": "string"
+          },
+          "processor": {
+            "type": "string"
+          },
+          "modality_metadata": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "source_size_bytes": {
+            "type": "integer"
+          },
+          "processing_time_ms": {
+            "type": "number"
+          },
+          "supported": {
+            "type": "boolean"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "compression_level": {
+            "type": "integer"
+          },
+          "original_characters": {
+            "type": "integer"
+          },
+          "processed_characters": {
+            "type": "integer"
+          },
+          "reduction_ratio": {
+            "type": "number"
+          },
+          "repetitions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "source_sha256": {
+            "type": "string"
+          },
+          "source_required_for_recovery": {
+            "type": "boolean"
+          },
+          "retained_blocks": {
+            "type": "integer"
+          },
+          "original_blocks": {
+            "type": "integer"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "content",
+          "content_type",
+          "profile",
+          "compression_level",
+          "original_characters",
+          "processed_characters",
+          "reduction_ratio",
+          "source_sha256"
+        ]
+      },
+      "ToolCodeValidationRequest": {
+        "type": "object",
+        "title": "ToolCodeValidationRequest",
+        "properties": {
+          "source": {
+            "type": "string",
+            "maxLength": 256000
+          },
+          "tools": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "default": {}
+          },
+          "max_iterations": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          },
+          "repair_missing_imports": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "source"
+        ]
+      },
+      "ToolCodeDiagnosticResponse": {
+        "type": "object",
+        "title": "ToolCodeDiagnosticResponse",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning"
+            ],
+            "default": "error"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ]
+      },
+      "ToolCodeValidationResponse": {
+        "type": "object",
+        "title": "ToolCodeValidationResponse",
+        "properties": {
+          "valid": {
+            "type": "boolean"
+          },
+          "original_source": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "plan": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "repairs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "description"
+              ]
+            }
+          },
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolCodeDiagnosticResponse"
+            }
+          },
+          "execution_boundary": {
+            "type": "string",
+            "const": "client_only",
+            "default": "client_only"
+          }
+        },
+        "required": [
+          "valid",
+          "original_source",
+          "source"
+        ]
+      },
+      "RuntimeContextCreateRequest": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "type": "array",
+            "title": "Messages",
+            "description": "Optional initial prompt messages. The Runtime retains only bounded process-local prompt state."
+          }
+        },
+        "type": "object",
+        "title": "RuntimeContextCreateRequest"
+      }
+    }
+  }
+}

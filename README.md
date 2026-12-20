@@ -14,9 +14,11 @@ It is designed to run as an ARC-managed service. Applications and other ARC serv
 - [Using the Inference Client](#using-the-inference-client)
 - [API Reference](#api-reference)
 - [Context and Token Management](#context-and-token-management)
+- [Retained Contexts and KV Snapshots](#retained-contexts-and-kv-snapshots)
 - [Streaming and Tool Calls](#streaming-and-tool-calls)
 - [Multimodal Inputs](#multimodal-inputs)
 - [Runtime Content Processing](#runtime-content-processing)
+- [Runtime Events and Tool-Code Validation](#runtime-events-and-tool-code-validation)
 - [Configuration](#configuration)
   - [Environment File](#environment-file)
   - [Model Configuration](#model-configuration)
@@ -54,11 +56,11 @@ OpenAI-style chat and completion requests default to non-streaming responses and
 
 The runtime is designed around one active main model instance.
 
-- A single model remains loaded for the lifetime of the service.
-- Chat and completion requests are stateless. Clients submit the messages or prompt required for each request.
-- A serialized request queue prevents concurrent operations from interfering with the shared model context.
-- KV sequence contents are cleared after completed, cancelled, or failed inference requests. The allocated KV buffer remains loaded and is reused.
-- Conversation history, agent state, orchestration, and persistent memory belong to ARC or the consuming application.
+- A single main model remains loaded for the lifetime of the service.
+- Legacy OpenAI-compatible requests remain stateless unless the caller opts into an ARC retained context.
+- A serialized request queue protects the shared llama.cpp context; only one client sequence is resident in the main model context at a time.
+- An active retained context can be snapshotted to bounded host RAM before another client uses the sequence. Model weights stay loaded.
+- The Client owns the durable transcript, source archive, orchestration and persistent Memory. Runtime context messages are bounded, process-local prompt state only; they are not a conversation database.
 - Embedding models use a separate, independently configured model context and are loaded lazily.
 
 The runtime does not implement agent orchestration or long-term memory.
@@ -190,7 +192,16 @@ All inference endpoints are available under `/v1`.
 | POST   | `/embeddings`           | Generate embeddings                                              |
 | POST   | `/tokenize`             | Token counts and optional token IDs                              |
 | POST   | `/context/inspect`      | Inspect the rendered prompt and context budget                   |
-| POST   | `/content/process`      | Normalize, deduplicate, and extractively process text/JSON       |
+| POST   | `/content/process`      | Normalize and process inline text or bounded document uploads   |
+| POST   | `/runtime/contexts`     | Create an opaque, client-owned inference context                 |
+| GET    | `/runtime/contexts/{context_id}` | Inspect retained-context and snapshot status           |
+| POST   | `/runtime/contexts/{context_id}/suspend` | Snapshot the active context and release its KV sequence |
+| POST   | `/runtime/contexts/{context_id}/resume` | Restore a compatible context snapshot or request reconstruction |
+| DELETE | `/runtime/contexts/{context_id}` | Release one client context and its snapshot                    |
+| GET    | `/runtime/content/processors` | Available document processors and enforced input limits      |
+| GET    | `/runtime/events`        | Separate request-correlated ARC lifecycle event stream          |
+| GET    | `/runtime/events/status` | Event history, subscriber and dropped-event diagnostics          |
+| POST   | `/runtime/tool-code/validate` | Static validation and deterministic repair of Python tool programs |
 | GET    | `/runtime/capabilities` | Active model, native and fallback modalities                     |
 | GET    | `/model`                | Active model metadata and capabilities                           |
 | GET    | `/models`               | Model listing                                                    |
@@ -264,6 +275,58 @@ The runtime reserves space for generation and a configurable safety margin befor
 Tool-enabled requests have an independent generation budget configured through `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS`.
 
 Use `/v1/context/inspect` to inspect the rendered prompt, token count, available context, and whether a request fits before generating a response.
+
+## Retained Contexts and KV Snapshots
+
+Retained contexts are an ARC extension for applications that want to continue a conversation without retransmitting its complete message history on every request. Existing OpenAI-compatible callers remain stateless when they omit `X-ARC-Context-ID`.
+
+A context is created with an opaque ID and scoped to the caller's `X-ARC-Client-ID`. The ID is not a credential: the Runtime checks both headers and returns the same not-found response for an unknown ID or an ID owned by a different client.
+
+Create a context and seed its trusted system instructions once:
+
+    curl -X POST http://127.0.0.1:7842/v1/runtime/contexts \
+      -H 'Content-Type: application/json' \
+      -H 'X-ARC-Client-ID: desktop-1' \
+      -d '{"messages":[{"role":"system","content":"You are ARC, a concise local assistant."}]}'
+
+Use the returned `ctx-...` ID. Send only the new user message:
+
+    curl -X POST http://127.0.0.1:7842/v1/chat/completions \
+      -H 'Content-Type: application/json' \
+      -H 'X-ARC-Client-ID: desktop-1' \
+      -H 'X-ARC-Context-ID: ctx-RETURNED_ID' \
+      -d '{"messages":[{"role":"user","content":"Explain KV caching."}],"max_tokens":512}'
+
+When `X-ARC-Context-ID` is present, `messages` means **new messages since the previous successful turn**, not the full transcript. The Runtime prepends its bounded context messages, renders the complete prompt with the model's actual chat template, and relies on llama.cpp's token-prefix matching to reuse an unchanged prompt/KV prefix. The assistant response is added to the retained context by the Runtime. Do not send that assistant response again on the next request. In retained mode, every chat delta accepts only new `user` and `tool` messages; `system` and `assistant` messages are rejected with HTTP 409 even when the context is empty. Seed trusted instructions and any restored assistant history through the context-creation payload. Create a new context to change trusted instructions or rebuild the prompt.
+
+Retained contexts are currently text-only. Context creation and chat requests containing image, audio or video parts return HTTP 409; use the stateless chat endpoint for multimodal turns until the snapshot/restore path has been validated with the native media handlers.
+
+For tool cycles, the assistant tool-call message has already been retained by the Runtime. After executing a returned tool call on the Client, send only the new `role="tool"` result message(s). The Client must still append the assistant tool-call message and tool output to its own durable transcript in order.
+
+The Runtime serializes context operations. Switching from context A to context B saves A's complete llama.cpp state to host RAM, clears the active KV sequence, and then restores B if a compatible snapshot exists. Only one sequence is active in the primary model context; this deliberately avoids allocating multiple full KV sequences on an approximately 8 GB VRAM machine. Model weights are not unloaded during a context switch.
+
+### Lifecycle endpoints
+
+- `POST /v1/runtime/contexts`: create a context. Requires `X-ARC-Client-ID`; optional initial `messages` can seed system instructions and a bounded starting prompt.
+- `GET /v1/runtime/contexts/{context_id}`: inspect status, message count, prompt token count and snapshot storage.
+- `POST /v1/runtime/contexts/{context_id}/suspend`: save the active context to host RAM and release its live sequence.
+- `POST /v1/runtime/contexts/{context_id}/resume`: restore a compatible snapshot; otherwise report that the next chat request must rebuild from the retained prompt messages.
+- `DELETE /v1/runtime/contexts/{context_id}`: release only that context. Releasing an inactive client does not clear another client's live sequence.
+
+All lifecycle endpoints require the owning `X-ARC-Client-ID`. Chat requests use both `X-ARC-Client-ID` and `X-ARC-Context-ID`. The regular `X-ARC-Session-ID` remains a correlation identifier and is not a substitute for the context owner.
+
+### Storage, limits and recovery
+
+Context state is process-local and stored in host RAM, not in GPU VRAM or on disk. The default snapshot budget is 2 GiB for all contexts; the registry allows at most 64 contexts, retains each context's current message representation up to 16 MiB, and expires inactive contexts after one hour when the registry is next accessed. Snapshot eviction uses least-recently-used ordering. The model weights and preallocated KV buffers stay loaded; clearing a sequence makes its positions reusable but does not promise that `nvidia-smi` reports less allocated VRAM.
+
+Before a snapshot is accepted, the Runtime records compatibility metadata for the model file identity, GGUF metadata and tokenizer-vocabulary signature, tokenizer implementation, chat-template hash, llama-cpp-python version, effective context/KV/RoPE parameters, LoRA configuration and registered adapters. Restores with a different fingerprint are rejected and fall back to prompt reconstruction. The Python-side llama.cpp score matrix is reduced to its final row in the host snapshot; the binding forces a fresh token evaluation after restore, avoiding a large duplicate score matrix per client. When the installed binding exposes the native state-size query, the Runtime checks the estimated snapshot size before allocating the serialized state buffer.
+
+If a snapshot cannot be created or the RAM budget cannot accommodate it, the Runtime does not clear the currently active sequence. The request that would cause the switch fails with HTTP 507, leaving the active context usable. If a snapshot is incompatible or fails to load, its binary copy is discarded and the next request rebuilds from that context's bounded messages. If the Runtime process restarts, all context IDs and snapshots are lost: the Client must create a new context from its own archive, summary and recent messages.
+
+The Runtime's retained message representation exists only to render and restore inference state. The Client remains the source of truth for full history, tool results, documents, assets, summary provenance and long-term Memory. The Runtime does not silently summarize older messages or archive large tool outputs. Existing `context_overflow="truncate"` behavior still removes oldest complete turns when the exact rendered prompt exceeds the budget; `reject` still returns HTTP 413. The Client should compact/archive and rehydrate deliberately before hitting that point.
+
+A global `POST /v1/runtime/cache/clear` remains administrative: it clears the live sequence and invalidates all binary snapshots while leaving bounded context messages available for reconstruction. It is not the normal way to suspend one client.
+
 
 ## Streaming and Tool Calls
 
@@ -388,9 +451,11 @@ Inline `data:` URLs are supported by default. Remote media URL fetching is disab
 
 ## Runtime Content Processing
 
-`POST /v1/content/process` provides deterministic, low-cost primitives. It does not replace the client-side document ingestion, AST/Tree-sitter processing, embedding similarity, or agent context archive. It accepts plain text or JSON and returns processed content, exact/near-duplicate metadata, source SHA-256, reduction statistics, and warnings.
+`POST /v1/content/process` accepts inline text or a base64-encoded file. The Runtime validates the bytes, selects a processor from the detected format, and returns detected type, processor name, source SHA-256, output/reduction statistics, modality metadata, warnings and processing duration. It does not archive the original input; the client/session store remains the source archive.
 
-Example:
+The endpoint supports built-in text, Markdown, JSON, CSV/TSV, and source-code handling. PDF and Office extraction are enabled only when their optional Python packages are installed. Check `GET /v1/runtime/content/processors` for the capabilities of the running installation.
+
+### Inline text
 
 ```json
 {
@@ -401,20 +466,165 @@ Example:
 }
 ```
 
-The six compression levels are:
+### File upload
 
-| Level | Behavior                                                                                                                                          |
-| ----: | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-|     0 | Raw input, unchanged byte-for-byte at the text level                                                                                              |
-|     1 | Safe Unicode/newline/whitespace normalization; JSON is compactly serialized                                                                       |
-|     2 | Exact text-block deduplication with occurrence metadata; JSON deduplicates repeated object records but preserves repeated scalar values and order |
-|     3 | Level 2 plus near-duplicate grouping using token-shingle Jaccard similarity                                                                       |
-|     4 | More aggressive lexical information-density filtering                                                                                             |
-|     5 | Maximum lexical filtering; highly lossy and not semantic understanding                                                                            |
+The Runtime does not require the caller to choose a compression strategy or MIME type for common document formats. Filename/MIME values are hints; file signatures and content validation are used before selecting a parser.
+
+```json
+{
+  "filename": "report.pdf",
+  "mime_type": "application/pdf",
+  "file_base64": "JVBERi0xLjQK...",
+  "profile": "agent",
+  "compression_level": 1
+}
+```
+
+Example response fields:
+
+```json
+{
+  "detected_type": "pdf",
+  "processor": "pypdf",
+  "source_sha256": "<sha256 of original file bytes>",
+  "source_size_bytes": 382901,
+  "processing_time_ms": 34.2,
+  "supported": true,
+  "partial": false,
+  "source_required_for_recovery": true,
+  "modality_metadata": {"modality": "document", "pages_total": 12, "pages_processed": 12},
+  "warnings": []
+}
+```
+
+The example values illustrate the response shape, not a performance guarantee. Unsupported or unavailable formats return `supported=false` and an explanatory warning; partial extraction sets `partial=true`. Scanned PDFs are not automatically OCR'd. The capability response reports whether Tesseract is installed, but this content processor does not invoke OCR.
+
+### Formats and bounded processing
+
+| Format | Runtime behavior |
+| --- | --- |
+| Text / Markdown / JSON | Built-in UTF-8 extraction and existing deterministic processing |
+| CSV / TSV | Parsed and canonically serialized; row order and duplicate rows are preserved |
+| Source code | Preserved verbatim at every compression level; no lossy code rewrite |
+| PDF | Optional text extraction with `pypdf`; scanned pages require an external OCR workflow |
+| DOCX | Optional text/table extraction with `python-docx` |
+| PPTX | Optional slide text/table extraction with `python-pptx` |
+| XLSX | Optional worksheet extraction with `openpyxl` |
+| Image / audio / video | Submit through `/v1/chat/completions` so existing native adapters or configured fallbacks handle the modality; this endpoint does not decode media |
+
+Optional document parsers can be installed into the Runtime environment with:
+
+```bash
+uv pip install "pypdf>=5" "python-docx>=1.1" "python-pptx>=1.0" "openpyxl>=3.1"
+```
+
+Processing limits are enforced by the Runtime and returned by `GET /v1/runtime/content/processors`:
+
+| Limit | Value |
+| --- | ---: |
+| Inline text or decoded upload | 20 MiB |
+| Extracted text | 1,000,000 characters |
+| PDF pages / PPTX slides | 100 |
+| Office archive members | 2,048 |
+| Office uncompressed archive size | 80 MiB |
+| Per-member compression ratio | 100:1 |
+| CSV/TSV rows | 50,000 |
+| CSV/TSV columns per row | 256 |\n| XLSX worksheets | 20 |\n| XLSX rows per worksheet | 10,000 |\n| XLSX columns per worksheet | 256 |
+| Processing budget | 30 seconds, checked cooperatively during parser work |
+
+The 30-second budget is cooperative, not an operating-system process kill; an underlying third-party parser call cannot always be interrupted while executing. File byte limits apply before parsing. Parser failures return an HTTP 400 response with a generic extraction error rather than echoing document contents.
+
+### Compression levels
+
+The levels remain compatible with the original text/JSON behavior. They are not a universal compression scale across file formats:
+
+| Level | Text / Markdown | JSON | CSV / TSV | Source code | Extracted PDF / Office text |
+| ----: | --- | --- | --- | --- | --- |
+| 0 | Exact pass-through | Exact pass-through | Exact pass-through | Exact pass-through | Extract then pass through extracted text |
+| 1 | Safe text normalization | Canonical compact JSON | Canonical CSV/TSV serialization | Verbatim | Text normalization |
+| 2 | Exact block deduplication | Exact duplicate object grouping | Canonical serialization; no row deduplication | Verbatim | Exact block deduplication |
+| 3 | Level 2 plus near-duplicate grouping | Existing JSON behavior | No near-deduplication | Verbatim | Level 2 plus near-duplicate grouping |
+| 4 | Lexical information-density filtering | Existing JSON behavior | No lexical filtering | Verbatim | Lexical information-density filtering |
+| 5 | Maximum lexical filtering; highly lossy | Existing JSON behavior | No lexical filtering | Verbatim | Maximum lexical filtering |
 
 For text deduplication, one original passage remains and a repetition annotation is appended. JSON duplicates are represented in the `repetitions` sidecar rather than by inserting non-JSON comments into the data. Exact block positions and occurrence counts are retained in that metadata.
 
-The runtime deliberately preserves code verbatim at all levels. Language-aware code compression requires AST/Tree-sitter processing and belongs in the inference client. Semantic document compression, query-aware ranking, embedding-based duplicate detection, and agent-history compaction also belong in the client. The runtime does not archive input sources: callers must retain the original content when `source_required_for_recovery` is true. Level 4/5 output can discard relevant information and should never replace the source of truth.
+For lossy outputs, keep the original file in the client/session archive and associate it with `source_sha256`. The Runtime does not persist assets, tool outputs or conversation history. Level 4/5 output can discard relevant information and must not replace the source of truth.
+
+## Runtime Events and Tool-Code Validation
+
+ARC-specific progress is delivered separately from the OpenAI-compatible endpoints. The default `/v1/chat/completions` and `/v1/completions` JSON and SSE bodies remain unchanged; ARC events are never inserted into those streams.
+
+### Correlation and subscription
+
+Clients may send the following optional headers with a request:
+
+| Header | Purpose |
+| --- | --- |
+| `X-ARC-Request-ID` | Client-generated request ID, echoed in the response and event payloads |
+| `X-ARC-Client-ID` | Opaque client correlation ID |
+| `X-ARC-Session-ID` | Opaque session correlation ID |
+| `X-ARC-Context-ID` | Opaque context correlation ID |
+| `X-ARC-Parent-Request-ID` | Parent request correlation ID |
+
+Identifiers must be ASCII and contain at most 128 characters from letters, digits, hyphen, underscore, period or colon. If `X-ARC-Request-ID` is omitted, the Runtime creates one and returns it in the `X-ARC-Request-ID` response header.
+
+Subscribe to `GET /v1/runtime/events?request_id=<id>` before submitting work, or reconnect using `Last-Event-ID: <request-id>:<sequence>`. The optional `after` query parameter can be used instead of the header. The stream uses standard SSE `event: arc` frames, a monotonically increasing per-request `sequence`, a stable `event_id`, and UTC timestamps. A comment heartbeat is sent every 15 seconds while idle. Disconnected subscribers are removed.
+
+```bash
+curl -N "http://127.0.0.1:7842/v1/runtime/events?request_id=demo-42" \
+  -H "Accept: text/event-stream"
+```
+
+A representative event:
+
+```json
+{
+  "event_id": "evt-...",
+  "request_id": "demo-42",
+  "sequence": 2,
+  "event_type": "context_budget_checked",
+  "timestamp": "2026-12-20T11:00:00Z",
+  "stage": "context",
+  "status": "completed",
+  "message": "Rendered prompt token budget checked",
+  "details": {
+    "prompt_tokens": 3120,
+    "output_tokens": 1024,
+    "context_window": 8192,
+    "remaining_tokens": 4048,
+    "fits": true
+  },
+  "client_id": "desktop",
+  "session_id": "session-7"
+}
+```
+
+The in-process broker retains the latest 512 events globally and supports at most 64 subscribers, each with a 64-event buffer. If a subscriber is slow, low-priority progress events are dropped before lifecycle/failure/completion events. `GET /v1/runtime/events/status` reports history/subscriber counts and dropped-event totals. Replay is bounded by the in-memory history and is not durable across service restarts. Events are a progress channel, not an authoritative request archive.
+
+Events currently emitted where the Runtime has a reliable boundary include request accepted/started/completed/cancelled/failed; exact rendered-context budget checks and overflow; content extraction start/warning/completion; and tool-code validation start/repair/completion/failure. Payloads contain counts and safe metadata only, not prompts, file contents, credentials or full tool outputs. The Runtime does not fabricate token-progress percentages. Queue wait, prompt-evaluation duration, model TTFT and inter-token latency are not exposed until the underlying engine provides reliable phase measurements. The `processing_time_ms` in content responses measures the Runtime processing call, not network latency.
+
+### Python tool program validation
+
+`POST /v1/runtime/tool-code/validate` accepts Python source and the tool names/argument schemas supplied by the Client. The Runtime parses the source with `ast`, statically checks the supported grammar and tool arguments, adds only unambiguous allowlisted standard-library imports, and returns the original/repaired source, a tool-call plan, repair log and structured diagnostics.
+
+```json
+{
+  "source": "result = tools.search(query='weather')",
+  "tools": {
+    "search": {
+      "properties": {"query": {"type": "string"}},
+      "required": ["query"]
+    }
+  },
+  "max_iterations": 20,
+  "repair_missing_imports": true
+}
+```
+
+The validator rejects unregistered tools, unknown/missing arguments, literal type mismatches, dynamic keyword expansion, unsupported method calls, dunder/reflection access, unsafe imports, filesystem/network/process access, unbounded loops and loops over an excessive number of literal iterations. Bounded loops are limited to literal `range()`, literal list/tuple values, or a tool-result slice such as `results[:10]`. The registry is limited to 256 tools, 128 arguments per tool and 512 KiB serialized size. Source is limited to 256 KiB and the default maximum loop count is 20 (configurable from 1 to 100 per request).
+
+The Runtime never calls `eval` or `exec`, does not import arbitrary packages and does not execute generated programs. A valid response is static validation only, not a security guarantee. The Client must execute the validated program in its own restricted environment, validate actual runtime argument values, enforce runtime time/resource limits, and retain tool results securely. See `execution_boundary: "client_only"` in the response.
 
 ## Configuration
 
@@ -489,6 +699,11 @@ ARC_RUNTIME_MAX_OUTPUT_TOKENS=3072
 ARC_RUNTIME_MAX_TOOL_CALL_TOKENS=4096
 ARC_RUNTIME_CONTEXT_SAFETY_MARGIN=16
 
+# Retained inference contexts (process-local host-RAM snapshots)
+ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES=2147483648
+ARC_RUNTIME_CONTEXT_IDLE_TTL_S=3600
+ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES=16777216
+
 # Runtime
 ARC_RUNTIME_PORT=7842
 ARC_RUNTIME_GEN_TIMEOUT_S=300
@@ -532,6 +747,9 @@ The configured model path must point to an existing GGUF file.
 | `ARC_RUNTIME_KV_CACHE_TYPE_V`       |   `f16` | KV cache value format: `f16`, `q8_0`, or `q4_0`      |
 | `ARC_RUNTIME_GEN_TIMEOUT_S`         |   `300` | Maximum generation operation timeout in seconds      |
 | `ARC_RUNTIME_CONTEXT_SAFETY_MARGIN` |    `16` | Reserved safety margin in context tokens             |
+| `ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES` | `2147483648` | Maximum total host-RAM snapshot storage (2 GiB) |
+| `ARC_RUNTIME_CONTEXT_IDLE_TTL_S` | `3600` | Expire inactive contexts after this many seconds when accessed (minimum 60) |
+| `ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES` | `16777216` | Maximum serialized prompt-message state per context (16 MiB; minimum 1,024 bytes) |
 | `ARC_RUNTIME_MAX_OUTPUT_TOKENS`     |  `3072` | Default generation budget for ordinary output        |
 | `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS`  |  `4096` | Default generation budget for tool-enabled requests  |
 
@@ -614,15 +832,17 @@ Debug tracing can expose detailed prompt and parser information. Disable it duri
 
 ## Runtime Resource Management
 
-The runtime maintains one shared main model context and serializes operations against it.
+The runtime maintains one shared main model context and serializes operations against it. Legacy requests remain stateless; requests that carry both ARC client and context headers opt into retained state.
 
 ### KV cache behavior
 
-After each chat or completion request, the active KV sequence contents are cleared.
+For a retained context, the active llama.cpp sequence remains live after a successful turn so the next appended prompt can reuse its cached prefix. When another client context is activated, the current sequence is saved to bounded host RAM before being cleared. A compatible inactive snapshot can later be restored without reloading model weights. A failed save never clears the active context.
 
-This prevents a later request from reusing another request's prompt state. It does not unload model weights or deallocate the preallocated KV buffer. Consequently, GPU memory usage reported by `nvidia-smi` may remain high even after a request completes.
+Without a retained context, chat and completion requests still begin from a clean sequence and clear their KV state after generation. This preserves existing OpenAI-compatible isolation semantics.
 
-`POST /v1/runtime/cache/clear` clears the active global sequence after earlier queued inference operations have completed. It is a global runtime operation, not a per-client or per-agent cache.
+Clearing KV sequence contents makes positions reusable but does not deallocate the preallocated KV buffer or return its reserved VRAM to the operating system. Consequently, `nvidia-smi` may continue to report high allocated VRAM.
+
+`POST /v1/runtime/cache/clear` is an explicit global administrative operation. It clears the live sequence and invalidates every binary context snapshot, while retaining in-process message representations for reconstruction. Use the per-context suspend/release endpoints for ordinary client lifecycle operations.
 
 ### Model lifecycle
 

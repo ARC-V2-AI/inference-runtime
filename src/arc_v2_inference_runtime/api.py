@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
 import uuid
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -24,6 +25,7 @@ from arc_v2_inference_runtime.types import (
     ChatRequest,
     CompletionRequest,
     ContentProcessRequest,
+    ContentProcessResponse,
     EmbeddingData,
     EmbeddingRequest,
     EmbeddingResponse,
@@ -33,12 +35,104 @@ from arc_v2_inference_runtime.types import (
     ToolCallDelta,
     ToolCallFunction,
     ToolCallFunctionDelta,
+    ToolCodeValidationRequest,
+    ToolCodeValidationResponse,
+    RuntimeContextCreateRequest,
 )
-from arc_v2_inference_runtime.engine.content_processing import process_content
+from arc_v2_inference_runtime.engine.content_processing import available_content_processors, process_content
+from arc_v2_inference_runtime.engine.events import RuntimeEventHub, parse_last_event_id
+from arc_v2_inference_runtime.engine.context_store import (
+    ContextCapacityError,
+    ContextNotFoundError,
+    ContextStoreError,
+)
+from arc_v2_inference_runtime.engine.multimodal import has_native_multimodal_parts
+from arc_v2_inference_runtime.engine.tool_code import validate_tool_code
 
 log = logging.getLogger(__name__)
 app = FastAPI(debug=ARC_RUNTIME_DEBUG.value)
+app.state.event_hub = RuntimeEventHub()
 VERSION = "/v1"
+
+
+def _event_hub(request: Request) -> RuntimeEventHub:
+    hub = getattr(request.app.state, "event_hub", None)
+    if hub is None:
+        hub = RuntimeEventHub()
+        request.app.state.event_hub = hub
+    return hub
+
+
+def _request_id(request: Request) -> str:
+    value = request.headers.get("X-ARC-Request-ID", "").strip()
+    if not value:
+        return _new_id("req")
+    if len(value) > 128 or not value.isascii() or not all(c.isalnum() or c in "-_.:" for c in value):
+        raise HTTPException(status_code=400, detail="Invalid X-ARC-Request-ID")
+    _correlation(request)
+    return value
+
+
+def _required_client_id(request: Request) -> str:
+    client_id = _correlation(request).get("client_id")
+    if not client_id:
+        raise HTTPException(
+            status_code=400,
+            detail="X-ARC-Client-ID is required for Runtime inference contexts",
+        )
+    return client_id
+
+
+def _context_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, ContextNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ContextCapacityError):
+        return HTTPException(status_code=507, detail=str(exc))
+    return HTTPException(status_code=409, detail=str(exc))
+
+
+def _correlation(request: Request) -> dict[str, str]:
+    cached = getattr(request.state, "arc_correlation", None)
+    if cached is not None:
+        return cached
+    result: dict[str, str] = {}
+    header_map = {
+        "X-ARC-Client-ID": "client_id",
+        "X-ARC-Session-ID": "session_id",
+        "X-ARC-Context-ID": "context_id",
+        "X-ARC-Parent-Request-ID": "parent_request_id",
+    }
+    for header, key in header_map.items():
+        value = request.headers.get(header, "").strip()
+        if not value:
+            continue
+        if len(value) > 128 or not value.isascii() or not all(c.isalnum() or c in "-_.:" for c in value):
+            raise HTTPException(status_code=400, detail=f"Invalid {header}")
+        result[key] = value
+    request.state.arc_correlation = result
+    return result
+
+
+def _publish_request_event(
+    hub: RuntimeEventHub,
+    request: Request,
+    request_id: str,
+    event_type: str,
+    *,
+    stage: str,
+    status: str,
+    message: str,
+    details: dict | None = None,
+) -> None:
+    hub.publish(
+        request_id,
+        event_type,
+        stage=stage,
+        status=status,
+        message=message,
+        details=details,
+        correlation=_correlation(request),
+    )
 
 
 def version_string(path: str) -> str:
@@ -119,6 +213,302 @@ async def api_root():
     }
 
 
+@app.get(version_string("/runtime/events"))
+async def runtime_events(request: Request, request_id: str, after: int = 0):
+    """Subscribe to request-correlated ARC lifecycle events."""
+    hub = _event_hub(request)
+    if after < 0:
+        raise HTTPException(status_code=400, detail="'after' must be non-negative")
+    last_header = parse_last_event_id(request.headers.get("Last-Event-ID"))
+    start_sequence = last_header[1] if last_header[0] == request_id else after
+    if (
+        len(request_id) > 128 or not request_id.isascii()
+        or not all(char.isalnum() or char in "-_.:" for char in request_id)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid request_id")
+    try:
+        subscriber_id, queue = hub.subscribe(request_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    replay = hub.replay(request_id, start_sequence)
+    last_sent = start_sequence
+
+    async def stream():
+        nonlocal last_sent
+        try:
+            for event in replay:
+                last_sent = max(last_sent, event.sequence)
+                payload = json.dumps(event.as_dict(), separators=(",", ":"))
+                yield f"id: {event.request_id}:{event.sequence}\nevent: arc\ndata: {payload}\n\n"
+            while not await request.is_disconnected():
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+                    continue
+                if event is None:
+                    break
+                if event.sequence <= last_sent:
+                    continue
+                last_sent = event.sequence
+                payload = json.dumps(event.as_dict(), separators=(",", ":"))
+                yield f"id: {event.request_id}:{event.sequence}\nevent: arc\ndata: {payload}\n\n"
+        finally:
+            hub.unsubscribe(subscriber_id)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get(version_string("/runtime/events/status"))
+async def runtime_events_status(request: Request):
+    return _event_hub(request).snapshot()
+
+
+@app.post(
+    version_string("/runtime/tool-code/validate"),
+    response_model=ToolCodeValidationResponse,
+)
+async def validate_tool_program(
+    payload: ToolCodeValidationRequest, request: Request, response: Response
+):
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    hub = _event_hub(request)
+    _publish_request_event(
+        hub, request, request_id, "tool_code_validation_started",
+        stage="tool_validation", status="running",
+        message="Static tool program validation started",
+    )
+    try:
+        result = validate_tool_code(
+            payload.source,
+            tool_schemas=payload.tools,
+            max_iterations=payload.max_iterations,
+            repair_missing_imports=payload.repair_missing_imports,
+        )
+    except (ValueError, TypeError) as exc:
+        _publish_request_event(
+            hub, request, request_id, "tool_code_validation_failed",
+            stage="tool_validation", status="failed",
+            message="Tool program validation could not be completed",
+        )
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    for repair in result.repairs:
+        _publish_request_event(
+            hub, request, request_id, "tool_code_repair_applied",
+            stage="tool_validation", status="completed",
+            message=repair.get("description", "A deterministic tool program repair was applied"),
+            details={"kind": repair.get("kind", "unknown")},
+        )
+    terminal_type = (
+        "tool_code_validation_completed" if result.valid
+        else "tool_code_validation_failed"
+    )
+    _publish_request_event(
+        hub, request, request_id, terminal_type,
+        stage="tool_validation",
+        status="completed" if result.valid else "failed",
+        message="Tool program passed static validation" if result.valid else "Tool program has validation diagnostics",
+        details={
+            "valid": result.valid,
+            "diagnostic_count": len(result.diagnostics),
+            "repair_count": len(result.repairs),
+            "tool_count": len(payload.tools),
+        },
+    )
+    return {
+        "valid": result.valid,
+        "original_source": result.original_source,
+        "source": result.source,
+        "plan": result.plan,
+        "repairs": result.repairs,
+        "diagnostics": [
+            {
+                "code": item.code, "message": item.message,
+                "line": item.line, "severity": item.severity,
+            }
+            for item in result.diagnostics
+        ],
+        "execution_boundary": "client_only",
+    }
+
+
+@app.post(version_string("/runtime/contexts"))
+async def create_runtime_context(
+    payload: RuntimeContextCreateRequest, request: Request, response: Response
+):
+    """Create an opaque, process-local inference context owned by one client."""
+    engine = _get_engine(request)
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    client_id = _required_client_id(request)
+    if has_native_multimodal_parts(payload.messages):
+        raise HTTPException(
+            status_code=409,
+            detail="Retained Runtime contexts currently support text-only initial messages",
+        )
+    try:
+        result = engine.create_context(client_id, payload.messages)
+    except ContextStoreError as exc:
+        raise _context_http_error(exc) from exc
+    _publish_request_event(
+        _event_hub(request), request, request_id, "context_created",
+        stage="context", status="completed", message="Process-local inference context created",
+        details={"context_id": result["context_id"], "message_count": result["message_count"]},
+    )
+    return result
+
+
+@app.get(version_string("/runtime/contexts/{context_id}"))
+async def runtime_context_status(
+    context_id: str, request: Request, response: Response
+):
+    engine = _get_engine(request)
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    client_id = _required_client_id(request)
+    lock = None
+    acquired = False
+    try:
+        lock = engine.context_lock(context_id, client_id)
+        await lock.acquire()
+        acquired = True
+        return engine.context_status(context_id, client_id)
+    except ContextStoreError as exc:
+        raise _context_http_error(exc) from exc
+    finally:
+        if acquired and lock is not None and lock.locked():
+            lock.release()
+
+
+@app.post(version_string("/runtime/contexts/{context_id}/suspend"))
+async def suspend_runtime_context(
+    context_id: str, request: Request, response: Response
+):
+    engine = _get_engine(request)
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    client_id = _required_client_id(request)
+    lock = None
+    acquired = False
+    _publish_request_event(
+        _event_hub(request), request, request_id, "context_snapshot_started",
+        stage="context_lifecycle", status="running",
+        message="Copying the live llama.cpp context to a host-RAM snapshot",
+    )
+    try:
+        lock = engine.context_lock(context_id, client_id)
+        await lock.acquire()
+        acquired = True
+        result = await engine.suspend_context(context_id, client_id)
+    except ContextStoreError as exc:
+        _publish_request_event(
+            _event_hub(request), request, request_id, "context_snapshot_failed",
+            stage="context_lifecycle", status="failed",
+            message="Context snapshot could not be completed safely",
+        )
+        raise _context_http_error(exc) from exc
+    except RuntimeError as exc:
+        _publish_request_event(
+            _event_hub(request), request, request_id, "context_snapshot_failed",
+            stage="context_lifecycle", status="failed",
+            message="Native context snapshot operation failed",
+        )
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    finally:
+        if acquired and lock is not None and lock.locked():
+            lock.release()
+    _publish_request_event(
+        _event_hub(request), request, request_id, "context_suspend_completed",
+        stage="context_lifecycle", status="completed",
+        message="Context suspended; model weights remain loaded",
+        details={"context_id": context_id, "snapshot_available": result["snapshot_available"], "snapshot_bytes": result["snapshot_bytes"]},
+    )
+    return result
+
+
+@app.post(version_string("/runtime/contexts/{context_id}/resume"))
+async def resume_runtime_context(
+    context_id: str, request: Request, response: Response
+):
+    engine = _get_engine(request)
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    client_id = _required_client_id(request)
+    lock = None
+    acquired = False
+    _publish_request_event(
+        _event_hub(request), request, request_id, "context_restore_started",
+        stage="context_lifecycle", status="running", message="Restoring the requested inference context",
+    )
+    try:
+        lock = engine.context_lock(context_id, client_id)
+        await lock.acquire()
+        acquired = True
+        result = await engine.resume_context(context_id, client_id)
+    except ContextStoreError as exc:
+        _publish_request_event(
+            _event_hub(request), request, request_id, "context_restore_failed",
+            stage="context_lifecycle", status="failed",
+            message="Context restore could not be completed safely",
+        )
+        raise _context_http_error(exc) from exc
+    except RuntimeError as exc:
+        _publish_request_event(
+            _event_hub(request), request, request_id, "context_restore_failed",
+            stage="context_lifecycle", status="failed",
+            message="Native context restore operation failed",
+        )
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    finally:
+        if acquired and lock is not None and lock.locked():
+            lock.release()
+    event_type = "context_restore_completed" if result["restored"] else "context_restore_fallback"
+    _publish_request_event(
+        _event_hub(request), request, request_id, event_type,
+        stage="context_lifecycle", status="completed",
+        message=("Compatible KV state restored from host RAM" if result["restored"] else "No compatible snapshot; the next request will rebuild from retained context messages"),
+        details={"context_id": context_id, "restored": result["restored"], "reconstructed": result["reconstructed"]},
+    )
+    return result
+
+
+@app.delete(version_string("/runtime/contexts/{context_id}"))
+async def release_runtime_context(
+    context_id: str, request: Request, response: Response
+):
+    engine = _get_engine(request)
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    client_id = _required_client_id(request)
+    lock = None
+    acquired = False
+    try:
+        lock = engine.context_lock(context_id, client_id)
+        await lock.acquire()
+        acquired = True
+        result = await engine.release_context(context_id, client_id)
+    except ContextStoreError as exc:
+        raise _context_http_error(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    finally:
+        if acquired and lock is not None and lock.locked():
+            lock.release()
+    _publish_request_event(
+        _event_hub(request), request, request_id, "context_release_completed",
+        stage="context_lifecycle", status="completed",
+        message="Inference context and host-RAM snapshot released",
+        details={"context_id": context_id},
+    )
+    return result
+
+
 @app.get(version_string("/runtime/version"))
 async def runtime_version(request: Request):
     """Expose the loaded source path and key routes for deployment diagnostics."""
@@ -134,7 +524,7 @@ async def runtime_version(request: Request):
         if getattr(route, "path", "") in expected
     }
     return {
-        "service_version": "0.3.8",
+        "service_version": "0.3.12",
         "api_module": __file__,
         "openai_routes_registered": sorted(registered),
         "openai_routes_missing": sorted(expected - registered),
@@ -228,75 +618,245 @@ class _Accumulator:
         )
 
 
-async def _chat_completions(req: ChatRequest, request: Request):
+async def _chat_completions(req: ChatRequest, request: Request, response: Response):
+    """OpenAI-compatible chat endpoint with optional ARC delta-context semantics."""
+    engine = _get_engine(request)
+    context_id = _correlation(request).get("context_id")
+    if not context_id:
+        return await _chat_completions_impl(req, request, response)
+
+    owner_client_id = _required_client_id(request)
+    lock = None
+    acquired = False
+    handed_off = False
+    try:
+        lock = engine.context_lock(context_id, owner_client_id)
+        await lock.acquire()
+        acquired = True
+        prior_messages = engine.context_messages(context_id, owner_client_id)
+        combined = req.model_copy(update={"messages": [*prior_messages, *req.messages]})
+        if has_native_multimodal_parts(combined.messages):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Retained Runtime contexts currently support text-only turns. "
+                    "Use the stateless chat endpoint for multimodal requests."
+                ),
+            )
+        if any(message.role in {"system", "assistant"} for message in req.messages):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Retained-context deltas may contain only new user/tool messages. "
+                    "System instructions and assistant responses are already retained by "
+                    "the Runtime; create a new context to change trusted instructions."
+                ),
+            )
+        result = await _chat_completions_impl(
+            combined, request, response,
+            context_id=context_id, context_owner_id=owner_client_id,
+        )
+        if isinstance(result, StreamingResponse):
+            original = result
+
+            async def locked_stream():
+                try:
+                    async for chunk in original.body_iterator:
+                        yield chunk
+                finally:
+                    if acquired and lock is not None and lock.locked():
+                        lock.release()
+
+            handed_off = True
+            forwarded_headers = {
+                key: value for key, value in original.headers.items()
+                if key.lower() not in {"content-type", "content-length"}
+            }
+            return StreamingResponse(
+                locked_stream(), status_code=original.status_code,
+                media_type=original.media_type, headers=forwarded_headers,
+                background=original.background,
+            )
+        return result
+    except ContextStoreError as exc:
+        raise _context_http_error(exc) from exc
+    finally:
+        if acquired and lock is not None and lock.locked() and not handed_off:
+            lock.release()
+
+
+async def _chat_completions_impl(
+    req: ChatRequest,
+    request: Request,
+    response: Response,
+    *,
+    context_id: str | None = None,
+    context_owner_id: str | None = None,
+):
     engine = _get_engine(request)
     completion_id = _new_id("chatcmpl")
     created = int(time.time())
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    hub = _event_hub(request)
+    _publish_request_event(hub, request, request_id, "request_accepted", stage="request", status="accepted", message="Chat request accepted")
 
     try:
         prepared = await engine.prepare_multimodal_request(req)
         fitted = engine.fit_chat_request(prepared)
+        budget = engine.count_chat_context(fitted)
+        if context_id is not None and context_owner_id is not None:
+            # Reserve enough host-side message-state capacity for the bounded
+            # assistant/tool-call response before starting expensive inference.
+            engine.validate_context_messages(
+                fitted.messages,
+                reserve_bytes=int(budget["max_output_tokens"]) * 128,
+            )
+        _publish_request_event(hub, request, request_id, "context_budget_checked", stage="context", status="completed",
+            message="Rendered prompt token budget checked",
+            details={
+                "prompt_tokens": budget["prompt_tokens"],
+                "output_tokens": budget["max_output_tokens"],
+                "context_window": budget["context_window"],
+                "remaining_tokens": budget["remaining_tokens"],
+                "fits": budget["fits"],
+            },
+        )
     except ContextLengthError as exc:
+        _publish_request_event(hub, request, request_id, "context_overflow", stage="context", status="failed", message="Protected context and current turn exceed the available budget")
+        _publish_request_event(hub, request, request_id, "request_failed", stage="request", status="failed", message="Chat request rejected by context limits")
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
+        _publish_request_event(hub, request, request_id, "request_failed", stage="request", status="failed", message="Chat request validation failed")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ContextStoreError as exc:
+        _publish_request_event(hub, request, request_id, "request_failed", stage="context", status="failed", message="Retained context state capacity or ownership check failed")
+        raise _context_http_error(exc) from exc
     except RuntimeError as exc:
+        _publish_request_event(hub, request, request_id, "request_failed", stage="request", status="failed", message="Chat request could not be prepared")
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if fitted.stream:
-
         async def event_stream():
             sent_role = False
             acc = _Accumulator()
-            async for chunk in engine.generate_chat(fitted):
-                acc.add(chunk)
-                delta = ChatCompletionChunkDelta()
-                if not sent_role:
-                    delta.role = "assistant"
-                    sent_role = True
-                if chunk.event:
-                    if chunk.event.kind == "content" and chunk.event.text:
-                        delta.content = chunk.event.text
-                    elif chunk.event.kind == "reasoning" and chunk.event.text:
-                        delta.reasoning_content = chunk.event.text
-                if chunk.audio is not None:
-                    delta.audio = chunk.audio
-                if chunk.audio_transcript is not None:
-                    delta.audio_transcript = chunk.audio_transcript
-                if chunk.tool_call:
-                    tc = chunk.tool_call
-                    delta.tool_calls = [
-                        ToolCallDelta(
-                            index=tc.index,
-                            id=tc.id,
-                            type="function" if tc.id or tc.name else None,
-                            function=ToolCallFunctionDelta(
-                                name=tc.name, arguments=tc.arguments_fragment or None
-                            ),
-                        )
-                    ]
-                out = ChatCompletionChunk(
-                    id=completion_id,
-                    created=created,
-                    model=engine.model_name,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=delta,
-                            finish_reason=chunk.finish_reason,
-                            warning=chunk.warning,
-                        )
-                    ],
-                    usage=chunk.usage,
+            context_committed = False
+            _publish_request_event(hub, request, request_id, "request_started", stage="generation", status="running", message="Chat generation entered the serialized runtime queue")
+            try:
+                async for chunk in engine.generate_chat(
+                    fitted, context_id=context_id, context_owner_id=context_owner_id
+                ):
+                    acc.add(chunk)
+                    # Commit the assistant turn before sending the terminal chunk.
+                    # If the stream is disconnected immediately after this chunk,
+                    # retained messages and the completed KV state still agree.
+                    if (
+                        chunk.finish_reason is not None
+                        and context_id is not None
+                        and context_owner_id is not None
+                        and not context_committed
+                    ):
+                        try:
+                            engine.replace_context_messages(
+                                context_id, context_owner_id,
+                                [*fitted.messages, acc.to_message()],
+                                prompt_tokens=int(budget["prompt_tokens"]),
+                            )
+                        except ContextStoreError as exc:
+                            await engine.invalidate_context(context_id, context_owner_id)
+                            _publish_request_event(
+                                hub, request, request_id, "request_failed",
+                                stage="context", status="failed",
+                                message="Generated turn could not be committed to retained context state",
+                            )
+                            raise _context_http_error(exc) from exc
+                        context_committed = True
+                    delta = ChatCompletionChunkDelta()
+                    if not sent_role:
+                        delta.role = "assistant"
+                        sent_role = True
+                    if chunk.event:
+                        if chunk.event.kind == "content" and chunk.event.text:
+                            delta.content = chunk.event.text
+                        elif chunk.event.kind == "reasoning" and chunk.event.text:
+                            delta.reasoning_content = chunk.event.text
+                    if chunk.audio is not None:
+                        delta.audio = chunk.audio
+                    if chunk.audio_transcript is not None:
+                        delta.audio_transcript = chunk.audio_transcript
+                    if chunk.tool_call:
+                        tc = chunk.tool_call
+                        delta.tool_calls = [
+                            ToolCallDelta(
+                                index=tc.index,
+                                id=tc.id,
+                                type="function" if tc.id or tc.name else None,
+                                function=ToolCallFunctionDelta(
+                                    name=tc.name, arguments=tc.arguments_fragment or None
+                                ),
+                            )
+                        ]
+                    out = ChatCompletionChunk(
+                        id=completion_id,
+                        created=created,
+                        model=engine.model_name,
+                        choices=[
+                            ChatCompletionChunkChoice(
+                                delta=delta,
+                                finish_reason=chunk.finish_reason,
+                                warning=chunk.warning,
+                            )
+                        ],
+                        usage=chunk.usage,
+                    )
+                    yield f"data: {out.model_dump_json(exclude_none=True)}\n\n"
+                if (
+                    context_id is not None
+                    and context_owner_id is not None
+                    and not context_committed
+                ):
+                    raise RuntimeError(
+                        "Retained-context generation ended without a terminal completion chunk"
+                    )
+                _publish_request_event(hub, request, request_id, "request_completed", stage="generation", status="completed",
+                    message="Chat generation completed", details=acc.usage,
                 )
-                yield f"data: {out.model_dump_json(exclude_none=True)}\n\n"
-            yield "data: [DONE]\n\n"
+                yield "data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                _publish_request_event(hub, request, request_id, "request_cancelled", stage="generation", status="cancelled", message="Chat stream consumer disconnected or cancelled")
+                raise
+            except Exception:
+                _publish_request_event(hub, request, request_id, "request_failed", stage="generation", status="failed", message="Chat generation failed")
+                raise
 
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
+        return StreamingResponse(
+            event_stream(), media_type="text/event-stream",
+            headers={"X-ARC-Request-ID": request_id},
+        )
 
     acc = _Accumulator()
-    async for chunk in engine.generate_chat(fitted):
-        acc.add(chunk)
+    _publish_request_event(hub, request, request_id, "request_started", stage="generation", status="running", message="Chat generation entered the serialized runtime queue")
+    try:
+        async for chunk in engine.generate_chat(
+            fitted, context_id=context_id, context_owner_id=context_owner_id
+        ):
+            acc.add(chunk)
+    except asyncio.CancelledError:
+        _publish_request_event(hub, request, request_id, "request_cancelled", stage="generation", status="cancelled", message="Chat request cancelled")
+        raise
+    except Exception:
+        _publish_request_event(hub, request, request_id, "request_failed", stage="generation", status="failed", message="Chat generation failed")
+        raise
+
     message = acc.to_message()
+    if context_id is not None and context_owner_id is not None:
+        engine.replace_context_messages(
+            context_id, context_owner_id, [*fitted.messages, message],
+            prompt_tokens=int(budget["prompt_tokens"]),
+        )
+    _publish_request_event(hub, request, request_id, "request_completed", stage="generation", status="completed",
+        message="Chat generation completed", details=acc.usage,
+    )
     return ChatCompletionResponse(
         id=completion_id,
         created=created,
@@ -313,78 +873,113 @@ async def _chat_completions(req: ChatRequest, request: Request):
 
 
 @app.post(version_string("/chat/completions"))
-async def chat_completions(req: ChatRequest, request: Request):
-    return await _chat_completions(req, request)
+async def chat_completions(req: ChatRequest, request: Request, response: Response):
+    return await _chat_completions(req, request, response)
 
 
 @app.post(version_string("/completions"))
-async def completions(req: CompletionRequest, request: Request):
+async def completions(req: CompletionRequest, request: Request, response: Response):
     engine = _get_engine(request)
     completion_id = _new_id("cmpl")
     created = int(time.time())
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    hub = _event_hub(request)
+    _publish_request_event(hub, request, request_id, "request_accepted", stage="request", status="accepted", message="Completion request accepted")
 
-    # Editor integrations can probe the completion endpoint before a buffer or
-    # cursor context exists. An empty prompt has no useful generation context;
-    # return an empty, successful completion instead of flooding logs with 400s.
     if not req.prompt.strip():
         payload = empty_completion_payload(completion_id, created, engine.model_name)
+        _publish_request_event(hub, request, request_id, "request_completed", stage="generation", status="completed", message="Empty prompt returned an empty completion")
         if req.stream:
-
             async def empty_event_stream():
                 yield f"data: {json.dumps(payload)}\n\n"
                 yield "data: [DONE]\n\n"
-
             return StreamingResponse(
-                empty_event_stream(), media_type="text/event-stream"
+                empty_event_stream(), media_type="text/event-stream",
+                headers={"X-ARC-Request-ID": request_id},
             )
-
         return payload
 
     try:
         req = engine.fit_completion_request(req)
+        prompt_tokens = len(engine.tokenize(req.prompt, add_bos=True, special=True))
+        output_tokens = int(req.max_output_tokens or engine.config.max_output_tokens)
+        _publish_request_event(hub, request, request_id, "context_budget_checked", stage="context", status="completed",
+            message="Completion prompt token budget checked",
+            details={
+                "prompt_tokens": prompt_tokens,
+                "output_tokens": output_tokens,
+                "context_window": int(engine.config.n_ctx),
+            },
+        )
     except ContextLengthError as exc:
+        _publish_request_event(hub, request, request_id, "context_overflow", stage="context", status="failed", message="Completion prompt exceeds the available budget")
+        _publish_request_event(hub, request, request_id, "request_failed", stage="request", status="failed", message="Completion request rejected by context limits")
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
+        _publish_request_event(hub, request, request_id, "request_failed", stage="request", status="failed", message="Completion request validation failed")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if req.stream:
-
         async def event_stream():
-            async for chunk in engine.generate_completion(req):
-                if (
-                    not chunk.event or chunk.event.kind != "content"
-                ) and not chunk.usage:
-                    continue
-                payload = {
-                    "id": completion_id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": engine.model_name,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "text": chunk.event.text if chunk.event else "",
-                            "finish_reason": chunk.finish_reason,
-                        }
-                    ],
-                }
-                if chunk.usage:
-                    payload["usage"] = chunk.usage
-                yield f"data: {json.dumps(payload)}\n\n"
-            yield "data: [DONE]\n\n"
-
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
+            _publish_request_event(hub, request, request_id, "request_started", stage="generation", status="running", message="Completion generation entered the serialized runtime queue")
+            usage = {}
+            try:
+                async for chunk in engine.generate_completion(req):
+                    if (
+                        not chunk.event or chunk.event.kind != "content"
+                    ) and not chunk.usage:
+                        continue
+                    if chunk.usage:
+                        usage = chunk.usage
+                    payload = {
+                        "id": completion_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": engine.model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "text": chunk.event.text if chunk.event else "",
+                                "finish_reason": chunk.finish_reason,
+                            }
+                        ],
+                    }
+                    if chunk.usage:
+                        payload["usage"] = chunk.usage
+                    yield f"data: {json.dumps(payload)}\n\n"
+                _publish_request_event(hub, request, request_id, "request_completed", stage="generation", status="completed", message="Completion generation completed", details=usage)
+                yield "data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                _publish_request_event(hub, request, request_id, "request_cancelled", stage="generation", status="cancelled", message="Completion stream consumer disconnected or cancelled")
+                raise
+            except Exception:
+                _publish_request_event(hub, request, request_id, "request_failed", stage="generation", status="failed", message="Completion generation failed")
+                raise
+        return StreamingResponse(
+            event_stream(), media_type="text/event-stream",
+            headers={"X-ARC-Request-ID": request_id},
+        )
 
     text_parts: list[str] = []
     finish_reason = None
     usage: dict[str, int] = {}
-    async for chunk in engine.generate_completion(req):
-        if chunk.event and chunk.event.kind == "content":
-            text_parts.append(chunk.event.text)
-        if chunk.finish_reason:
-            finish_reason = chunk.finish_reason
-        if chunk.usage:
-            usage = chunk.usage
+    _publish_request_event(hub, request, request_id, "request_started", stage="generation", status="running", message="Completion generation entered the serialized runtime queue")
+    try:
+        async for chunk in engine.generate_completion(req):
+            if chunk.event and chunk.event.kind == "content":
+                text_parts.append(chunk.event.text)
+            if chunk.finish_reason:
+                finish_reason = chunk.finish_reason
+            if chunk.usage:
+                usage = chunk.usage
+    except asyncio.CancelledError:
+        _publish_request_event(hub, request, request_id, "request_cancelled", stage="generation", status="cancelled", message="Completion request cancelled")
+        raise
+    except Exception:
+        _publish_request_event(hub, request, request_id, "request_failed", stage="generation", status="failed", message="Completion generation failed")
+        raise
+    _publish_request_event(hub, request, request_id, "request_completed", stage="generation", status="completed", message="Completion generation completed", details=usage)
     return {
         "id": completion_id,
         "object": "text_completion",
@@ -445,16 +1040,66 @@ async def inspect_context(req: ChatRequest, request: Request):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@app.post(version_string("/content/process"))
-async def content_process(req: ContentProcessRequest):
+@app.get(version_string("/runtime/content/processors"))
+async def runtime_content_processors():
+    return {
+        "processors": available_content_processors(),
+        "limits": {
+            "max_file_bytes": 20 * 1024 * 1024,
+            "max_extracted_characters": 1_000_000,
+            "max_document_pages_or_slides": 100,
+            "max_archive_members": 2048,
+            "max_archive_uncompressed_bytes": 80 * 1024 * 1024,
+            "max_csv_rows": 50000,
+            "max_csv_columns": 256,
+            "max_xlsx_sheets": 20,
+            "max_xlsx_rows_per_sheet": 10000,
+            "max_xlsx_columns_per_sheet": 256,
+            "max_processing_seconds": 30,
+        },
+        "ocr": "Capability is reported when tesseract is installed; automatic OCR is not yet invoked by the content processor.",
+    }
+
+
+@app.post(
+    version_string("/content/process"),
+    response_model=ContentProcessResponse,
+)
+async def content_process(req: ContentProcessRequest, request: Request, response: Response):
     """Run deterministic normalization/deduplication/extractive processing.
 
     This endpoint does not perform semantic LLM compression or AST-based code
     rewriting; those remain client-side features.
     """
+    request_id = _request_id(request)
+    response.headers["X-ARC-Request-ID"] = request_id
+    hub = _event_hub(request)
+    started_at = time.perf_counter()
+    _publish_request_event(hub, request, request_id, "request_accepted", stage="content", status="accepted", message="Content processing request accepted")
+    _publish_request_event(hub, request, request_id, "file_processing_started", stage="extraction", status="running", message="Detecting and extracting supplied content")
     try:
-        return process_content(req).model_dump()
+        result = await asyncio.to_thread(process_content, req)
+        result = result.model_copy(update={
+            "processing_time_ms": (time.perf_counter() - started_at) * 1000.0
+        })
+        for warning in result.warnings:
+            _publish_request_event(hub, request, request_id, "file_processing_warning", stage="extraction", status="warning", message=warning[:200])
+        _publish_request_event(
+            hub, request, request_id, "file_processing_completed", stage="content", status="completed",
+            message="Content processing completed",
+            details={
+                "detected_type": result.detected_type,
+                "processor": result.processor,
+                "source_size_bytes": result.source_size_bytes,
+                "processed_characters": result.processed_characters,
+                "processing_time_ms": result.processing_time_ms,
+                "partial": result.partial,
+                "supported": result.supported,
+            },
+        )
+        return result.model_dump()
     except ValueError as exc:
+        _publish_request_event(hub, request, request_id, "request_failed", stage="content", status="failed", message="Content processing failed")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -471,6 +1116,18 @@ async def runtime_capabilities(request: Request):
         ),
         "moonshine_configured": engine.audio_fallback.configured,
         "audio_stt": engine.audio_fallback.status(),
+        "runtime_features": {
+            "event_channel": True,
+            "event_subscriber_limit": _event_hub(request).max_subscribers,
+            "event_history_limit": _event_hub(request).history.maxlen,
+            "event_subscriber_buffer": _event_hub(request).subscriber_buffer,
+            "python_tool_code_validation": True,
+            "context_snapshots": True,
+            "context_delta_messages": True,
+            "context_snapshot_storage": "bounded_process_ram",
+            "content_asset_references": False,
+        },
+        "content_processors": available_content_processors(),
     }
 
 
@@ -493,8 +1150,9 @@ async def clear_runtime_cache(request: Request):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {
         **result,
-        "scope": "global_active_sequence",
+        "scope": "global_all_contexts_and_snapshots",
         "allocated_vram_released": False,
+        "contexts_preserved_for_reconstruction": result.get("contexts_preserved_for_reconstruction", 0),
     }
 
 

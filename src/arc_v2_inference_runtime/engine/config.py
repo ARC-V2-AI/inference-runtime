@@ -17,6 +17,9 @@ from arc_v2_inference_runtime.constants import (
     ARC_RUNTIME_AUDIO_MODEL_CACHE_PATH,
     ARC_RUNTIME_AUDIO_TOKEN_RESERVATION,
     ARC_RUNTIME_CONTEXT_SAFETY_MARGIN,
+    ARC_RUNTIME_CONTEXT_IDLE_TTL_S,
+    ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES,
+    ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES,
     ARC_RUNTIME_DEBUG,
     ARC_RUNTIME_EMBEDDING_FALLBACK_TO_CHAT,
     ARC_RUNTIME_EMBEDDING_FORMAT,
@@ -326,6 +329,9 @@ class EngineConfig:
     # Their budget is independent from ordinary assistant prose.
     max_tool_call_tokens: int = 4096
     context_safety_margin_tokens: int = 16
+    context_snapshot_max_bytes: int = 2 * 1024**3
+    context_idle_ttl_s: int = 3600
+    context_messages_max_bytes: int = 16 * 1024**2
 
     # --- Sampling defaults ---
     # Used whenever a request doesn't set its own value. Thinking vs
@@ -553,6 +559,12 @@ class EngineConfig:
             raise RuntimeError("ARC_RUNTIME_MAX_TOOL_CALL_TOKENS must be positive")
         if ARC_RUNTIME_CONTEXT_SAFETY_MARGIN.value < 0:
             raise RuntimeError("ARC_RUNTIME_CONTEXT_SAFETY_MARGIN cannot be negative")
+        if ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES.value < 1:
+            raise RuntimeError("ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES must be positive")
+        if ARC_RUNTIME_CONTEXT_IDLE_TTL_S.value < 60:
+            raise RuntimeError("ARC_RUNTIME_CONTEXT_IDLE_TTL_S must be at least 60 seconds")
+        if ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES.value < 1024:
+            raise RuntimeError("ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES must be at least 1024 bytes")
         if (
             ARC_RUNTIME_MAX_TOOL_CALL_TOKENS.value
             + ARC_RUNTIME_CONTEXT_SAFETY_MARGIN.value
@@ -636,6 +648,9 @@ class EngineConfig:
             max_output_tokens=int(ARC_RUNTIME_MAX_OUTPUT_TOKENS.value),
             max_tool_call_tokens=int(ARC_RUNTIME_MAX_TOOL_CALL_TOKENS.value),
             context_safety_margin_tokens=int(ARC_RUNTIME_CONTEXT_SAFETY_MARGIN.value),
+            context_snapshot_max_bytes=int(ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES.value),
+            context_idle_ttl_s=int(ARC_RUNTIME_CONTEXT_IDLE_TTL_S.value),
+            context_messages_max_bytes=int(ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES.value),
             sampling_temperature_thinking=float(
                 ARC_RUNTIME_SAMPLING_TEMPERATURE_THINKING.value
             ),

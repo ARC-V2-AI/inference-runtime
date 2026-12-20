@@ -215,6 +215,12 @@ class CompletionRequest(GenerationRequest):
     prompt: str
 
 
+class RuntimeContextCreateRequest(BaseModel):
+    """Create a process-local inference context with optional trusted messages."""
+
+    messages: list[ChatMessage] = Field(default_factory=list)
+
+
 class EmbeddingRequest(BaseModel):
     input: str | list[str]
     input_type: Literal["raw", "query", "document"] = "raw"
@@ -237,17 +243,39 @@ class ContentProcessRequest(BaseModel):
     normalization, deduplication and extractive filtering primitives.
     """
 
-    content: str
-    content_type: Literal["text", "markdown", "json", "code"] = "text"
+    content: str | None = None
+    file_base64: str | None = None
+    filename: str | None = Field(default=None, max_length=255)
+    mime_type: str | None = Field(default=None, max_length=128)
+    content_type: Literal["text", "markdown", "json", "code", "csv", "tsv"] = "text"
     profile: Literal["general", "agent", "code", "structured"] = "general"
     compression_level: int = Field(default=0, ge=0, le=5)
     query: str | None = None
+
+    @model_validator(mode="after")
+    def require_content_or_file(self) -> "ContentProcessRequest":
+        if self.content is None and self.file_base64 is None:
+            raise ValueError("Provide either content or file_base64")
+        if self.content is not None and self.file_base64 is not None:
+            raise ValueError("Provide content or file_base64, not both")
+        if self.file_base64 is not None and len(self.file_base64) > 28 * 1024 * 1024:
+            raise ValueError("Encoded file exceeds the 20 MiB content processing limit")
+        if self.content is not None and len(self.content.encode("utf-8")) > 20 * 1024 * 1024:
+            raise ValueError("Content exceeds the 20 MiB content processing limit")
+        return self
 
 
 class ContentProcessResponse(BaseModel):
     content: str
     content_type: str
     profile: str
+    detected_type: str = "text"
+    processor: str = "text"
+    modality_metadata: dict[str, Any] = Field(default_factory=dict)
+    source_size_bytes: int = 0
+    processing_time_ms: float = 0.0
+    supported: bool = True
+    partial: bool = False
     compression_level: int
     original_characters: int
     processed_characters: int
@@ -258,6 +286,30 @@ class ContentProcessResponse(BaseModel):
     retained_blocks: int = 0
     original_blocks: int = 0
     warnings: list[str] = Field(default_factory=list)
+
+
+class ToolCodeValidationRequest(BaseModel):
+    source: str = Field(max_length=256_000)
+    tools: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    max_iterations: int = Field(default=20, ge=1, le=100)
+    repair_missing_imports: bool = True
+
+
+class ToolCodeDiagnosticResponse(BaseModel):
+    code: str
+    message: str
+    line: int | None = None
+    severity: Literal["error", "warning"] = "error"
+
+
+class ToolCodeValidationResponse(BaseModel):
+    valid: bool
+    original_source: str
+    source: str
+    plan: list[dict[str, Any]] = Field(default_factory=list)
+    repairs: list[dict[str, str]] = Field(default_factory=list)
+    diagnostics: list[ToolCodeDiagnosticResponse] = Field(default_factory=list)
+    execution_boundary: Literal["client_only"] = "client_only"
 
 
 class ChatCompletionChoice(BaseModel):
