@@ -995,13 +995,89 @@ async def completions(req: CompletionRequest, request: Request, response: Respon
 
 @app.post(version_string("/audio/speech"))
 async def audio_speech(req: AudioSpeechRequest, request: Request):
-    """Synthesize local speech to WAV without using the chat model GPU."""
+    """Synthesize local speech to WAV, or stream low-latency mono PCM chunks."""
     engine = _get_engine(request)
     request_id = _request_id(request)
+    event_hub = _event_hub(request)
     _publish_request_event(
-        _event_hub(request), request, request_id, "speech_synthesis_started",
+        event_hub, request, request_id, "speech_synthesis_started",
         stage="speech", status="running", message="Local TTS synthesis started",
+        details={"stream": req.stream, "language": req.language, "voice": req.voice},
     )
+
+    if req.stream:
+        if req.response_format != "pcm":
+            raise HTTPException(
+                status_code=400,
+                detail="Streaming TTS requires response_format='pcm'.",
+            )
+        speech_stream = engine.audio_tts.stream(
+            req.input, language=req.language, voice=req.voice
+        )
+
+        def first_chunk_or_none():
+            try:
+                return next(speech_stream)
+            except StopIteration:
+                return None
+
+        try:
+            first = await asyncio.to_thread(first_chunk_or_none)
+        except ValueError as exc:
+            _publish_request_event(
+                event_hub, request, request_id, "speech_synthesis_failed",
+                stage="speech", status="failed", message=str(exc)[:240],
+            )
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            log.exception("Local TTS stream initialization failed")
+            _publish_request_event(
+                event_hub, request, request_id, "speech_synthesis_failed",
+                stage="speech", status="failed", message=type(exc).__name__,
+            )
+            raise HTTPException(status_code=503, detail=f"Local speech streaming failed: {exc}") from exc
+
+        if first is None:
+            raise HTTPException(status_code=503, detail="TTS provider returned no audio chunks")
+
+        first_samples, sample_rate, provider, voice, first_text = first
+
+        def pcm_body():
+            from arc_v2_inference_runtime.engine.audio_tts import encode_pcm16
+            try:
+                yield encode_pcm16(first_samples)
+                for samples, chunk_rate, chunk_provider, chunk_voice, chunk_text in speech_stream:
+                    if chunk_rate != sample_rate:
+                        raise RuntimeError("TTS sample rate changed during one streamed response")
+                    yield encode_pcm16(samples)
+                _publish_request_event(
+                    event_hub, request, request_id, "speech_synthesis_completed",
+                    stage="speech", status="completed", message="TTS audio stream completed",
+                    details={"provider": provider, "voice": voice, "sample_rate": sample_rate},
+                )
+            except Exception as exc:
+                log.exception("Local TTS stream failed after response start")
+                _publish_request_event(
+                    event_hub, request, request_id, "speech_synthesis_failed",
+                    stage="speech", status="failed", message=type(exc).__name__,
+                )
+                raise
+
+        return StreamingResponse(
+            pcm_body(),
+            media_type="audio/pcm",
+            headers={
+                "X-ARC-Request-ID": request_id,
+                "X-ARC-Speech-Provider": provider,
+                "X-ARC-Speech-Voice": voice,
+                "X-ARC-Sample-Rate": str(sample_rate),
+                "X-ARC-Audio-Format": "pcm_s16le_mono",
+                "X-ARC-First-Chunk-Text": first_text[:256],
+            },
+        )
+
+    if req.response_format != "wav":
+        raise HTTPException(status_code=400, detail="Non-streaming TTS requires response_format='wav'.")
     try:
         samples, sample_rate, provider, voice = await asyncio.to_thread(
             engine.audio_tts.synthesize,
@@ -1013,20 +1089,20 @@ async def audio_speech(req: AudioSpeechRequest, request: Request):
         payload = encode_wav(samples, sample_rate)
     except ValueError as exc:
         _publish_request_event(
-            _event_hub(request), request, request_id, "speech_synthesis_failed",
+            event_hub, request, request_id, "speech_synthesis_failed",
             stage="speech", status="failed", message=str(exc)[:240],
         )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         log.exception("Local TTS synthesis failed")
         _publish_request_event(
-            _event_hub(request), request, request_id, "speech_synthesis_failed",
+            event_hub, request, request_id, "speech_synthesis_failed",
             stage="speech", status="failed", message=type(exc).__name__,
         )
         raise HTTPException(status_code=503, detail=f"Local speech synthesis failed: {exc}") from exc
 
     _publish_request_event(
-        _event_hub(request), request, request_id, "speech_synthesis_completed",
+        event_hub, request, request_id, "speech_synthesis_completed",
         stage="speech", status="completed", message="Local TTS synthesis completed",
         details={"provider": provider, "voice": voice, "sample_rate": sample_rate,
                  "audio_bytes": len(payload)},
