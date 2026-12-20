@@ -152,6 +152,51 @@ class ChatMessage(BaseModel):
     tool_calls: list[ToolCall] | None = None
 
 
+def normalize_system_message_order(messages: list[ChatMessage]) -> list[ChatMessage]:
+    """Move system instructions to the front and merge them into one message.
+
+    Several model-native chat templates only support a single system message,
+    and require it to be the first message. Keep the relative order of every
+    non-system message unchanged.
+    """
+    system_messages = [message for message in messages if message.role == "system"]
+    if not system_messages:
+        return messages
+
+    if len(system_messages) == 1:
+        system_message = system_messages[0]
+    else:
+        contents = [message.content for message in system_messages]
+        if all(content is None or isinstance(content, str) for content in contents):
+            text_parts = [content for content in contents if content]
+            merged_content: str | list[ContentPart] | None = (
+                "\n\n".join(text_parts) if text_parts else None
+            )
+        else:
+            merged_parts: list[ContentPart] = []
+            for content in contents:
+                if content is None or content == "" or content == []:
+                    continue
+                if merged_parts:
+                    merged_parts.append(TextContentPart(type="text", text="\n\n"))
+                if isinstance(content, str):
+                    merged_parts.append(TextContentPart(type="text", text=content))
+                else:
+                    merged_parts.extend(content)
+            merged_content = merged_parts or None
+
+        # Preserve the first system message's metadata while combining its
+        # instruction content with the remaining system messages.
+        system_message = system_messages[0].model_copy(
+            update={"content": merged_content}
+        )
+
+    remaining_messages = [
+        message for message in messages if message.role != "system"
+    ]
+    return [system_message, *remaining_messages]
+
+
 ReasoningEffort = Literal["auto", "none", "on"]
 
 
@@ -209,6 +254,11 @@ class ChatRequest(GenerationRequest):
     tool_choice: Literal["auto", "none", "required"] | NamedToolChoice | None = None
     # Keep generic OpenAI clients on ordinary answer text unless reasoning is requested.
     reasoning_effort: ReasoningEffort = "none"
+
+    @field_validator("messages")
+    @classmethod
+    def normalize_system_messages(cls, messages: list[ChatMessage]) -> list[ChatMessage]:
+        return normalize_system_message_order(messages)
 
 
 class CompletionRequest(GenerationRequest):
