@@ -7,6 +7,8 @@ returned as PCM samples so the API layer can choose the container format.
 from __future__ import annotations
 
 import importlib.util
+import io
+import wave
 import logging
 import re
 import sys
@@ -213,3 +215,22 @@ class MoonshineTTSProvider:
     def close(self) -> None:
         with self._lock:
             self._close_active()
+
+
+def encode_wav(samples: np.ndarray, sample_rate: int) -> bytes:
+    """Encode mono float PCM as a standard 16-bit PCM WAV payload."""
+    audio = np.asarray(samples, dtype=np.float32)
+    if audio.ndim != 1 or audio.size == 0:
+        raise ValueError("WAV encoding requires non-empty mono audio")
+    if sample_rate < 1:
+        raise ValueError("WAV sample rate must be positive")
+    if not np.isfinite(audio).all():
+        raise ValueError("WAV samples contain non-finite values")
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(int(sample_rate))
+        stream.writeframes(pcm.tobytes())
+    return buffer.getvalue()
