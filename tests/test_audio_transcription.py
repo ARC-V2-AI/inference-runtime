@@ -46,3 +46,20 @@ def test_decode_audio_bytes_rejects_empty_or_invalid_payload(monkeypatch):
         audio.decode_audio_bytes(b"not-audio")
 
 
+
+
+
+def test_decode_audio_bytes_rejects_duration_over_limit(monkeypatch):
+    import pytest
+
+    samples = np.zeros(16_001, dtype="<f4")
+
+    monkeypatch.setattr(
+        audio.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=samples.tobytes(), stderr=b""
+        ),
+    )
+    with pytest.raises(ValueError, match="duration exceeds"):
+        audio.decode_audio_bytes(b"audio", max_duration_s=1)
