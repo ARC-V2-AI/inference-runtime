@@ -99,6 +99,7 @@ class RuntimeEventHub:
                     "request_accepted", "request_completed", "request_cancelled",
                     "request_failed", "context_overflow", "file_processing_completed",
                     "tool_code_validation_failed", "tool_code_validation_completed",
+                    "tool_call_incomplete",
                     "context_suspend_completed",
                     "context_release_completed", "context_restore_completed",
                 }
