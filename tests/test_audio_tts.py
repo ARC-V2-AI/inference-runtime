@@ -35,6 +35,16 @@ class _FakeSynthesizer:
         assert text
         return np.asarray([0.0, 0.25, -0.25], dtype=np.float32), 22_050
 
+    def stream(self, text: str):
+        if self.selected_voice == "broken_stream_voice":
+            raise RuntimeError("stream engine unavailable")
+        from types import SimpleNamespace
+        yield SimpleNamespace(
+            samples=np.asarray([0.0, 0.1, -0.1], dtype=np.float32),
+            sample_rate=22_050,
+            text=text,
+        )
+
     def stop(self) -> None:
         self.stopped = True
 
@@ -114,3 +124,31 @@ def test_encode_wav_creates_pcm_wav():
 def test_encode_wav_rejects_empty_audio():
     with pytest.raises(ValueError):
         encode_wav(np.asarray([], dtype=np.float32), 16_000)
+
+
+def test_stream_yields_pcm_chunks_with_provider_metadata(monkeypatch):
+    _install_fake_moonshine(monkeypatch)
+    provider = MoonshineTTSProvider(default_language="de")
+
+    chunks = list(provider.stream("Hallo ARC", language="de"))
+
+    assert len(chunks) == 1
+    samples, sample_rate, provider_name, voice, text = chunks[0]
+    assert np.allclose(samples, [0.0, 0.1, -0.1])
+    assert sample_rate == 22_050
+    assert provider_name == "moonshine"
+    assert voice == ""
+    assert text == "Hallo ARC"
+
+
+def test_stream_falls_back_to_piper_before_first_chunk(monkeypatch):
+    _install_fake_moonshine(monkeypatch)
+    provider = MoonshineTTSProvider(default_language="de")
+
+    chunks = list(provider.stream(
+        "Hallo ARC", language="de", voice="broken_stream_voice"
+    ))
+
+    assert chunks
+    assert chunks[0][2] == "piper"
+    assert chunks[0][3] == "piper_de_DE-thorsten-high"
