@@ -1112,6 +1112,9 @@
             "enum": [
               "auto",
               "none",
+              "low",
+              "medium",
+              "high",
               "on"
             ],
             "title": "Reasoning Effort",
