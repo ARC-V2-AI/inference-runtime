@@ -26,6 +26,7 @@ from arc_v2_inference_runtime.types import (
     ChatRequest,
     CompletionRequest,
     AudioSpeechRequest,
+    AudioTranscriptionRequest,
     ContentProcessRequest,
     ContentProcessResponse,
     EmbeddingData,
@@ -1023,6 +1024,78 @@ async def completions(req: CompletionRequest, request: Request, response: Respon
             {"index": 0, "text": "".join(text_parts), "finish_reason": finish_reason}
         ],
         "usage": usage,
+    }
+
+
+@app.post(version_string("/audio/transcriptions"))
+async def audio_transcriptions(req: AudioTranscriptionRequest, request: Request):
+    """Transcribe an audio file directly to editable text using local Moonshine STT."""
+    engine = _get_engine(request)
+    request_id = _request_id(request)
+    event_hub = _event_hub(request)
+    _publish_request_event(
+        event_hub, request, request_id, "speech_transcription_started",
+        stage="speech", status="running", message="Local audio transcription started",
+        details={"language": req.language, "filename": req.filename},
+    )
+    try:
+        try:
+            audio_bytes = base64.b64decode(req.audio, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="Audio must be valid base64 data") from exc
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Audio payload is empty")
+        if len(audio_bytes) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Audio payload exceeds the 20 MiB limit")
+
+        from arc_v2_inference_runtime.engine.audio import decode_audio_bytes
+
+        samples = await asyncio.to_thread(
+            decode_audio_bytes,
+            audio_bytes,
+            ffmpeg_path=engine.audio_fallback.ffmpeg_path,
+            sample_rate=16_000,
+        )
+        transcript = await asyncio.to_thread(
+            engine.audio_fallback.transcribe_pcm,
+            samples,
+            16_000,
+            req.language,
+        )
+        language = req.language or engine.audio_fallback.default_language
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        _publish_request_event(
+            event_hub, request, request_id, "speech_transcription_failed",
+            stage="speech", status="failed", message=str(exc)[:240],
+        )
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.exception("Local audio transcription failed")
+        _publish_request_event(
+            event_hub, request, request_id, "speech_transcription_failed",
+            stage="speech", status="failed", message=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503, detail=f"Local audio transcription failed: {exc}"
+        ) from exc
+
+    _publish_request_event(
+        event_hub, request, request_id, "speech_transcription_completed",
+        stage="speech", status="completed", message="Audio transcription completed",
+        details={
+            "language": language,
+            "characters": len(transcript),
+            "duration_s": round(samples.size / 16_000, 2),
+        },
+    )
+    return {
+        "text": transcript,
+        "language": language,
+        "provider": "moonshine",
+        "sample_rate": 16_000,
+        "duration_s": round(samples.size / 16_000, 2),
     }
 
 

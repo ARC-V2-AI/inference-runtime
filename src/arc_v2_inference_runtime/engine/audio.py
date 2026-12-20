@@ -13,6 +13,7 @@ import logging
 import re
 import shutil
 import sys
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,60 @@ _ARCHITECTURE_NAMES = {
     "small-streaming": "SMALL_STREAMING",
     "medium-streaming": "MEDIUM_STREAMING",
 }
+def decode_audio_bytes(
+    payload: bytes,
+    *,
+    ffmpeg_path: str = "ffmpeg",
+    sample_rate: int = 16_000,
+    max_duration_s: int = 600,
+) -> np.ndarray:
+    """Decode an audio file to mono float32 PCM for the STT provider."""
+    if not payload:
+        raise ValueError("Audio payload is empty")
+    if len(payload) > 20 * 1024 * 1024:
+        raise ValueError("Audio payload exceeds the 20 MiB limit")
+    if sample_rate <= 0 or max_duration_s <= 0:
+        raise ValueError("Audio decoder limits must be positive")
+    command = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel", "error",
+        "-i", "pipe:0",
+        "-vn",
+        "-t", str(max_duration_s + 1),
+        "-ac", "1",
+        "-ar", str(sample_rate),
+        "-f", "f32le",
+        "pipe:1",
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=45,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Audio decoding exceeded the 45 second limit") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Could not start FFmpeg for audio decoding: {exc}") from exc
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"Unsupported or invalid audio file: {detail[:500]}")
+    if len(completed.stdout) % 4:
+        raise ValueError("Audio decoder returned an incomplete PCM sample")
+    samples = np.frombuffer(completed.stdout, dtype="<f4").copy()
+    if samples.size == 0:
+        raise ValueError("Audio file contains no decodable samples")
+    if samples.size > sample_rate * max_duration_s:
+        raise ValueError(f"Audio duration exceeds the {max_duration_s} second limit")
+    if not np.isfinite(samples).all():
+        raise ValueError("Audio decoder returned non-finite samples")
+    return np.clip(samples, -1.0, 1.0)
+
+
 _NON_LATIN_LANGUAGES = {"ar", "ja", "ko", "uk", "zh"}
 
 

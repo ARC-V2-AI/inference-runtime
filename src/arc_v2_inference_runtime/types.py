@@ -90,6 +90,15 @@ class AudioSpeechRequest(BaseModel):
     stream: bool = False
 
 
+class AudioTranscriptionRequest(BaseModel):
+    """Audio-to-text request; payload is base64-encoded audio file bytes."""
+
+    model_config = ConfigDict(extra="forbid")
+    audio: str = Field(min_length=1, max_length=28_000_000)
+    language: str | None = Field(default=None, max_length=16)
+    filename: str | None = Field(default=None, max_length=255)
+
+
 class InputAudioContentPart(BaseModel):
     model_config = ConfigDict(extra="allow")
     type: Literal["input_audio"]

@@ -4,7 +4,11 @@ on:
   push:
     paths:
       - "src/arc_v2_inference_runtime/engine/audio_tts.py"
+      - "src/arc_v2_inference_runtime/engine/audio.py"
+      - "src/arc_v2_inference_runtime/api.py"
+      - "src/arc_v2_inference_runtime/types.py"
       - "tests/test_audio_tts.py"
+      - "tests/test_audio_transcription*.py"
       - ".github/workflows/audio-tts-tests.yml"
   pull_request:
     paths:
@@ -25,8 +29,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install isolated test dependencies
-        run: python -m pip install --upgrade numpy pytest
+        run: python -m pip install --upgrade fastapi httpx numpy pytest
       - name: Test provider and fallback behavior
         env:
           PYTHONPATH: src
-        run: python -m pytest -q tests/test_audio_tts.py
+        run: python -m pytest -q tests/test_audio_tts.py tests/test_audio_transcription.py tests/test_audio_transcription_api.py
