@@ -1,5 +1,8 @@
 import asyncio
+import importlib.util
 import logging
+import shutil
+from pathlib import Path
 
 from llama_cpp import Llama
 
@@ -13,6 +16,10 @@ from arc_v2_inference_runtime.engine.model_types import (
     detect_model_protocols,
 )
 from arc_v2_inference_runtime.engine.templating import ChatTemplateRenderer
+from arc_v2_inference_runtime.engine.native_adapters import (
+    LoadedNativeAdapter,
+    load_native_adapters,
+)
 
 # GGML KV-cache quantization type constants. Not all llama-cpp-python builds
 # expose these; we degrade gracefully (skip the kwarg) if they're missing.
@@ -38,6 +45,12 @@ class Model:
         self._model: Llama | None = None
         self._renderer: ChatTemplateRenderer | None = None
         self._protocol: ModelProtocol | None = None
+        self._chat_handler = None
+        self._supports_images = False
+        self._native_adapters: list[LoadedNativeAdapter] = []
+        self._native_input_modalities: set[str] = {"text"}
+        self._native_output_modalities: set[str] = {"text"}
+        self._active_model_path: Path = config.model_path
 
     @property
     def loaded(self) -> bool:
@@ -61,6 +74,30 @@ class Model:
         if self._model is None:
             raise RuntimeError("Model is not loaded")
         return self._model
+
+    @property
+    def supports_images(self) -> bool:
+        return "image" in self._native_input_modalities
+
+    @property
+    def supports_audio(self) -> bool:
+        return "audio" in self._native_input_modalities
+
+    @property
+    def supports_video(self) -> bool:
+        return "video" in self._native_input_modalities
+
+    @property
+    def native_input_modalities(self) -> list[str]:
+        return sorted(self._native_input_modalities)
+
+    @property
+    def native_output_modalities(self) -> list[str]:
+        return sorted(self._native_output_modalities)
+
+    @property
+    def active_model_path(self) -> Path:
+        return self._active_model_path
 
     @property
     def renderer(self) -> ChatTemplateRenderer:
@@ -169,22 +206,32 @@ class Model:
             eos_id = None
             eos_token = None
 
-        return ModelInfo(
-            name=_metadata.get("general.name", "unknown"),
-            architecture=architecture,
-            context_length=int(
-                _metadata.get(
-                    f"{architecture}.context_length",
-                    "unknown",
-                ),
-            ),
+        raw_context_length = _metadata.get(f"{architecture}.context_length")
+        try:
+            context_length = int(raw_context_length)
+        except (TypeError, ValueError):
+            # Some GGUFs omit this metadata or expose it in an unexpected form.
+            # The configured context is then the only reliable runtime bound.
+            context_length = int(self.config.n_ctx)
+            logger.warning(
+                "GGUF %s has no valid %s.context_length; using configured n_ctx=%s",
+                self._active_model_path,
+                architecture,
+                context_length,
+            )
+
+        self._info = ModelInfo(
+            name=str(_metadata.get("general.name", "unknown")),
+            architecture=str(architecture),
+            context_length=context_length,
             raw_metadata=_metadata,
-            chat_template=_metadata.get("tokenizer.chat_template", "unknown"),
+            chat_template=_metadata.get("tokenizer.chat_template") or None,
             bos_token=bos_token,
             bos_token_id=bos_id,
             eos_token=eos_token,
             eos_token_id=eos_id,
         )
+        return self._info
 
     @property
     def capabilities(self) -> ModelCapabilities:
@@ -216,11 +263,33 @@ class Model:
 
         _protocols = detect_model_protocols(_template)
 
+        fallback_modalities: set[str] = set()
+        if (
+            (
+                self.config.moonshine_model_path is not None
+                or self.config.audio_auto_download
+            )
+            and importlib.util.find_spec("moonshine_voice") is not None
+            and shutil.which(self.config.ffmpeg_path) is not None
+            and "audio" not in self._native_input_modalities
+        ):
+            fallback_modalities.add("audio")
+        if (
+            self._supports_images
+            and shutil.which(self.config.ffmpeg_path)
+            and "video" not in self._native_input_modalities
+        ):
+            fallback_modalities.add("video")
+        available_inputs = self._native_input_modalities | fallback_modalities
         return ModelCapabilities(
             reasoning=_protocols.reasoning_format != ReasoningFormat.NONE,
             tool_calling=_protocols.tool_call_format != ToolCallFormat.NONE,
             model_protocols=_protocols,
             context_length=_info.context_length,
+            input_modalities=sorted(available_inputs),
+            output_modalities=sorted(self._native_output_modalities),
+            native_input_modalities=sorted(self._native_input_modalities),
+            fallback_input_modalities=sorted(fallback_modalities),
         )
 
     @staticmethod
@@ -283,70 +352,190 @@ class Model:
 
         return kwargs  # pyright: ignore[reportUnknownVariableType]
 
-    def _load(self):
-        n_gpu_layers = self.config.n_gpu_layers
-        attempts = [n_gpu_layers]
+    def _gpu_attempts(self) -> list[int]:
+        attempts = [self.config.n_gpu_layers]
+        current = self.config.n_gpu_layers
+        while current > 0:
+            current = max(0, current - 8)
+            if current not in attempts:
+                attempts.append(current)
+        return attempts
 
-        # If GPU layers are requested
-        if n_gpu_layers > 0:
-            # Reduce GPU layers by 8 for each fallback attempt.
-            # This creates a list of fallback GPU-layer counts, decreasing by 8 each attempt.
-            current = n_gpu_layers
-            while current > 0:
-                current = max(0, current - 8)
-                if current not in attempts:
-                    attempts.append(current)
+    def _make_chat_handler(self, model_path: Path, *, mmproj_path: Path | None):
+        if self.config.multimodal_mode == "off":
+            self._supports_images = False
+            self._native_input_modalities = {"text"}
+            self._native_output_modalities = {"text"}
+            self._native_adapters = []
+            return None
+
+        handler = None
+        self._native_adapters = []
+        self._supports_images = False
+        self._native_input_modalities = {"text"}
+        self._native_output_modalities = {"text"}
+
+        mmproj = mmproj_path
+        if mmproj is None and self.config.multimodal_mode == "auto":
+            candidates = sorted(model_path.parent.glob("*mmproj*.gguf"))
+            if len(candidates) == 1:
+                mmproj = candidates[0]
+                logger.info("Auto-discovered multimodal projector: %s", mmproj)
+            elif len(candidates) > 1:
+                logger.warning(
+                    "Found multiple possible mmproj files; set ARC_RUNTIME_MMPROJ_PATH explicitly"
+                )
+        if mmproj is not None:
+            try:
+                from llama_cpp.llama_chat_format import MTMDChatHandler
+            except ImportError as exc:
+                if self.config.multimodal_mode == "required":
+                    raise RuntimeError(
+                        "This llama-cpp-python build does not expose MTMDChatHandler"
+                    ) from exc
+                logger.warning(
+                    "MTMDChatHandler unavailable; continuing with registered adapters"
+                )
+            else:
+                try:
+                    handler = MTMDChatHandler(
+                        clip_model_path=str(mmproj),
+                        verbose=self.config.verbose,
+                        use_gpu=self.config.mmproj_use_gpu,
+                    )
+                    self._supports_images = True
+                    self._native_input_modalities.add("image")
+                    logger.info("Initialized native image handler using %s", mmproj)
+                except Exception:
+                    if self.config.multimodal_mode == "required":
+                        raise
+                    logger.exception(
+                        "Could not initialize multimodal projector; continuing without image support"
+                    )
+
+        handler, self._native_adapters = load_native_adapters(
+            config=self.config,
+            model_path=model_path,
+            base_chat_handler=handler,
+        )
+        for adapter in self._native_adapters:
+            self._native_input_modalities.update(adapter.input_modalities)
+            self._native_output_modalities.update(adapter.output_modalities)
+        # Third-party adapters may provide image support without the built-in
+        # MTMD projector handler, so the modality set is authoritative.
+        self._supports_images = "image" in self._native_input_modalities
+        if self.config.multimodal_mode == "required" and handler is None:
+            raise RuntimeError(
+                "ARC_RUNTIME_MULTIMODAL_MODE=required, but no native multimodal handler "
+                "could be initialized. Configure a compatible projector or adapter."
+            )
+        return handler
+
+    def prepare_native_messages(self, messages: list) -> list:
+        """Apply model/backend-specific message transforms before serialization.
+
+        Adapters receive validated ARC ChatMessage models and must return the
+        same list shape with content accepted by their registered handler.
+        """
+        prepared = messages
+        for loaded in self._native_adapters:
+            if loaded.prepare_messages is None:
+                continue
+            prepared = loaded.prepare_messages(prepared)
+            if not isinstance(prepared, list):
+                raise TypeError(
+                    f"Native adapter {loaded.name!r} prepare_messages() must return a list"
+                )
+        return prepared
+
+    def _load_model_path(self, model_path: Path, *, mmproj_path: Path | None) -> None:
+        handler = self._make_chat_handler(model_path, mmproj_path=mmproj_path)
+        handler_options = [handler]
+        if handler is not None and self.config.multimodal_mode == "auto":
+            # A projector can exist but be incompatible with a particular GGUF.
+            # In auto mode retain a usable text model rather than failing startup.
+            handler_options.append(None)
 
         perf_kwargs = self._perf_kwargs()  # pyright: ignore[reportUnknownVariableType]
         last_error: Exception | None = None
-
-        # Try each GPU-layer configuration with and without optional performance settings.
-        for layers in attempts:
-            for kwargs in (perf_kwargs, {}) if perf_kwargs else ({},):  # pyright: ignore[reportUnknownVariableType]
-                try:
-                    if kwargs:
+        for candidate_handler in handler_options:
+            for layers in self._gpu_attempts():
+                kwargs_options = (perf_kwargs, {}) if perf_kwargs else ({},)
+                for kwargs in kwargs_options:  # pyright: ignore[reportUnknownVariableType]
+                    constructor_kwargs = dict(kwargs)  # pyright: ignore[reportUnknownArgumentType]
+                    if candidate_handler is not None:
+                        constructor_kwargs["chat_handler"] = candidate_handler
+                    try:
                         logger.info(
-                            "Trying Llama() with n_gpu_layers=%d perf_kwargs=%s",
+                            "Loading model=%s gpu_layers=%s multimodal=%s",
+                            model_path,
                             layers,
-                            kwargs,  # pyright: ignore[reportUnknownArgumentType]
+                            candidate_handler is not None,
                         )
-                    else:
-                        logger.info(
-                            "Trying Llama() with n_gpu_layers=%d (no perf kwargs)",
+                        model = Llama(
+                            model_path=str(model_path),
+                            n_ctx=self.config.n_ctx,
+                            n_threads=self.config.n_threads,
+                            n_batch=self.config.n_batch,
+                            n_gpu_layers=layers,
+                            embedding=False,
+                            verbose=self.config.verbose,
+                            **constructor_kwargs,  # pyright: ignore[reportUnknownArgumentType]
+                        )
+                        self._model = model
+                        self._chat_handler = candidate_handler
+                        if candidate_handler is None:
+                            self._supports_images = False
+                            self._native_adapters = []
+                            self._native_input_modalities = {"text"}
+                            self._native_output_modalities = {"text"}
+                        # `_make_chat_handler` sets native modality support
+                        # for the selected model and configured adapters.
+                        self._active_model_path = model_path
+                        return
+                    except TypeError as exc:
+                        last_error = exc
+                        if kwargs:
+                            logger.warning(
+                                "Llama() rejected optional performance kwargs: %s", exc
+                            )
+                            continue
+                        logger.exception("Llama() rejected model/handler configuration")
+                    except Exception as exc:
+                        last_error = exc
+                        logger.exception(
+                            "Llama() construction failed for %s (gpu_layers=%s, multimodal=%s)",
+                            model_path,
                             layers,
+                            candidate_handler is not None,
                         )
+                    # If the projector failed, the loop moves to the handler-free
+                    # candidate; if model loading failed, it tries reduced GPU layers.
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError(f"Unable to load model: {model_path}")
 
-                    self._model = Llama(
-                        model_path=str(self.config.model_path),
-                        n_ctx=self.config.n_ctx,
-                        n_threads=self.config.n_threads,
-                        n_batch=self.config.n_batch,
-                        n_gpu_layers=layers,
-                        embedding=False,
-                        verbose=self.config.verbose,
-                        **kwargs,  # pyright: ignore[reportUnknownArgumentType]
-                    )
-                    return
+    def _load(self):
+        candidates: list[tuple[Path, Path | None]] = [
+            (self.config.model_path, self.config.mmproj_path)
+        ]
+        if self.config.fallback_model_path is not None:
+            candidates.append(
+                (self.config.fallback_model_path, self.config.fallback_mmproj_path)
+            )
 
-                except TypeError as exc:
-                    # Unknown kwarg for this llama-cpp-python build -- retry
-                    # this same n_gpu_layers without the extra perf kwargs
-                    # rather than treating it as an OOM-style failure.
-                    last_error = exc
-                    if kwargs:
-                        logger.warning(
-                            "Llama() rejected perf kwargs %s (%s); retrying without them",
-                            kwargs,  # pyright: ignore[reportUnknownArgumentType]
-                            exc,
-                        )
-                    continue
-                except Exception as exc:
-                    last_error = exc
-                    logger.exception(
-                        "Llama() construction failed with n_gpu_layers=%d kwargs=%s",
-                        layers,
-                        kwargs,  # pyright: ignore[reportUnknownArgumentType]
+        last_error: Exception | None = None
+        for model_path, mmproj_path in candidates:
+            try:
+                self._load_model_path(model_path, mmproj_path=mmproj_path)
+                if model_path != self.config.model_path:
+                    logger.warning(
+                        "Primary model failed; loaded fallback model %s", model_path
                     )
+                return
+            except Exception as exc:
+                last_error = exc
+                logger.exception("Unable to load configured model %s", model_path)
         assert last_error is not None
         raise last_error
 
@@ -437,3 +626,9 @@ class Model:
         self._protocol = None
         self._info = None
         self._capabilities = None
+        self._chat_handler = None
+        self._supports_images = False
+        self._native_adapters = []
+        self._native_input_modalities = {"text"}
+        self._native_output_modalities = {"text"}
+        self._active_model_path = self.config.model_path

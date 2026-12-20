@@ -252,7 +252,9 @@ class AgenticStreamParser:
                 if prefix:
                     out.append(
                         ParsedEvent(
-                            kind="reasoning" if self._mode == "reasoning" else "content",
+                            kind="reasoning"
+                            if self._mode == "reasoning"
+                            else "content",
                             text=prefix,
                         )
                     )

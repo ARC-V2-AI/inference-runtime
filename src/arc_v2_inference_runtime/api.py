@@ -6,9 +6,12 @@ import time
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from arc_v2_inference_runtime.constants import ARC_RUNTIME_DEBUG
+from arc_v2_inference_runtime.api_compat import empty_completion_payload
 from arc_v2_inference_runtime.engine.context_manager import ContextLengthError
 from arc_v2_inference_runtime.engine.engine import Engine, GenerationChunk
 from arc_v2_inference_runtime.types import (
@@ -20,6 +23,7 @@ from arc_v2_inference_runtime.types import (
     ChatMessage,
     ChatRequest,
     CompletionRequest,
+    ContentProcessRequest,
     EmbeddingData,
     EmbeddingRequest,
     EmbeddingResponse,
@@ -30,6 +34,7 @@ from arc_v2_inference_runtime.types import (
     ToolCallFunction,
     ToolCallFunctionDelta,
 )
+from arc_v2_inference_runtime.engine.content_processing import process_content
 
 log = logging.getLogger(__name__)
 app = FastAPI(debug=ARC_RUNTIME_DEBUG.value)
@@ -40,10 +45,110 @@ def version_string(path: str) -> str:
     return f"{VERSION}{path}"
 
 
+@app.exception_handler(StarletteHTTPException)
+async def openai_http_exception_handler(request: Request, exc: StarletteHTTPException):
+    """Use the OpenAI-style error envelope for versioned API requests."""
+    if not request.url.path.startswith(VERSION + "/") and request.url.path != VERSION:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    if exc.status_code == 404:
+        error_type = "invalid_request_error"
+        error_code = "not_found"
+    elif exc.status_code == 429:
+        error_type = "rate_limit_error"
+        error_code = "rate_limit_exceeded"
+    elif 400 <= exc.status_code < 500:
+        error_type = "invalid_request_error"
+        error_code = None
+    else:
+        error_type = "server_error"
+        error_code = None
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "message": str(exc.detail),
+                "type": error_type,
+                "param": None,
+                "code": error_code,
+            }
+        },
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def openai_validation_exception_handler(
+    request: Request, exc: RequestValidationError
+):
+    """Normalize Pydantic validation failures to OpenAI's HTTP 400 envelope."""
+    if not request.url.path.startswith(VERSION + "/") and request.url.path != VERSION:
+        return JSONResponse(status_code=422, content={"detail": exc.errors()})
+    errors = exc.errors()
+    first = errors[0] if errors else {}
+    location = first.get("loc") or ()
+    parameter = (
+        ".".join(
+            str(item) for item in location if item not in {"body", "query", "path"}
+        )
+        or None
+    )
+    message = first.get("msg", "Invalid request")
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error": {
+                "message": str(message),
+                "type": "invalid_request_error",
+                "param": parameter,
+                "code": "invalid_request",
+            }
+        },
+    )
+
+
+@app.get(VERSION)
+async def api_root():
+    return {
+        "object": "api",
+        "version": "openai-compatible",
+        "endpoints": [
+            "/v1/models",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+        ],
+    }
+
+
+@app.get(version_string("/runtime/version"))
+async def runtime_version(request: Request):
+    """Expose the loaded source path and key routes for deployment diagnostics."""
+    expected = {
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+    }
+    registered = {
+        getattr(route, "path", "")
+        for route in request.app.routes
+        if getattr(route, "path", "") in expected
+    }
+    return {
+        "service_version": "0.3.8",
+        "api_module": __file__,
+        "openai_routes_registered": sorted(registered),
+        "openai_routes_missing": sorted(expected - registered),
+        "chat_reasoning_default": "none",
+        "stream_default": False,
+    }
+
+
 def _get_engine(request: Request) -> Engine:
     engine = getattr(request.app.state, "engine", None)
     if engine is None:
-        raise HTTPException(status_code=503, detail="Inference runtime is not initialized")
+        raise HTTPException(
+            status_code=503, detail="Inference runtime is not initialized"
+        )
     return engine
 
 
@@ -59,6 +164,8 @@ class _Accumulator:
         self.usage: dict[str, int] = {}
         self.finish_reason: str | None = None
         self.warning: str | None = None
+        self.audio_chunks: list[dict] = []
+        self.audio_transcript: str | None = None
 
     def add(self, chunk: GenerationChunk) -> None:
         if chunk.event:
@@ -76,6 +183,15 @@ class _Accumulator:
             if tc.name:
                 entry["name"] = tc.name
             entry["arguments"] += tc.arguments_fragment or ""
+        if chunk.audio is not None:
+            # Keep chunk boundaries intact. Audio chunks may be independently
+            # encoded packets; concatenating their base64 strings would corrupt
+            # the payload. Streaming clients receive each chunk as it arrives.
+            self.audio_chunks.append(chunk.audio)
+        if chunk.audio_transcript is not None:
+            self.audio_transcript = (
+                self.audio_transcript or ""
+            ) + chunk.audio_transcript
         if chunk.usage:
             self.usage = chunk.usage
         if chunk.finish_reason:
@@ -102,6 +218,12 @@ class _Accumulator:
             role="assistant",
             content="".join(self.content_parts) or None,
             reasoning_content="".join(self.reasoning_parts) or None,
+            audio=(
+                self.audio_chunks[0]
+                if len(self.audio_chunks) == 1
+                else ({"chunks": self.audio_chunks} if self.audio_chunks else None)
+            ),
+            audio_transcript=self.audio_transcript,
             tool_calls=tool_calls,
         )
 
@@ -112,13 +234,17 @@ async def _chat_completions(req: ChatRequest, request: Request):
     created = int(time.time())
 
     try:
-        fitted = engine.fit_chat_request(req)
+        prepared = await engine.prepare_multimodal_request(req)
+        fitted = engine.fit_chat_request(prepared)
     except ContextLengthError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if fitted.stream:
+
         async def event_stream():
             sent_role = False
             acc = _Accumulator()
@@ -133,6 +259,10 @@ async def _chat_completions(req: ChatRequest, request: Request):
                         delta.content = chunk.event.text
                     elif chunk.event.kind == "reasoning" and chunk.event.text:
                         delta.reasoning_content = chunk.event.text
+                if chunk.audio is not None:
+                    delta.audio = chunk.audio
+                if chunk.audio_transcript is not None:
+                    delta.audio_transcript = chunk.audio_transcript
                 if chunk.tool_call:
                     tc = chunk.tool_call
                     delta.tool_calls = [
@@ -192,6 +322,24 @@ async def completions(req: CompletionRequest, request: Request):
     engine = _get_engine(request)
     completion_id = _new_id("cmpl")
     created = int(time.time())
+
+    # Editor integrations can probe the completion endpoint before a buffer or
+    # cursor context exists. An empty prompt has no useful generation context;
+    # return an empty, successful completion instead of flooding logs with 400s.
+    if not req.prompt.strip():
+        payload = empty_completion_payload(completion_id, created, engine.model_name)
+        if req.stream:
+
+            async def empty_event_stream():
+                yield f"data: {json.dumps(payload)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                empty_event_stream(), media_type="text/event-stream"
+            )
+
+        return payload
+
     try:
         req = engine.fit_completion_request(req)
     except ContextLengthError as exc:
@@ -200,9 +348,12 @@ async def completions(req: CompletionRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if req.stream:
+
         async def event_stream():
             async for chunk in engine.generate_completion(req):
-                if (not chunk.event or chunk.event.kind != "content") and not chunk.usage:
+                if (
+                    not chunk.event or chunk.event.kind != "content"
+                ) and not chunk.usage:
                     continue
                 payload = {
                     "id": completion_id,
@@ -286,9 +437,41 @@ async def tokenize(req: TokenizeRequest, request: Request):
 async def inspect_context(req: ChatRequest, request: Request):
     engine = _get_engine(request)
     try:
-        return {"model": engine.model_name, **engine.count_chat_context(req)}
+        prepared = await engine.prepare_multimodal_request(req)
+        return {"model": engine.model_name, **engine.count_chat_context(prepared)}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post(version_string("/content/process"))
+async def content_process(req: ContentProcessRequest):
+    """Run deterministic normalization/deduplication/extractive processing.
+
+    This endpoint does not perform semantic LLM compression or AST-based code
+    rewriting; those remain client-side features.
+    """
+    try:
+        return process_content(req).model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get(version_string("/runtime/capabilities"))
+async def runtime_capabilities(request: Request):
+    engine = _get_engine(request)
+    return {
+        "model": engine.model_name,
+        "capabilities": engine.capabilities.model_dump(),
+        "fallback_model": (
+            str(engine.model.active_model_path)
+            if engine.model.active_model_path != engine.config.model_path
+            else None
+        ),
+        "moonshine_configured": engine.audio_fallback.configured,
+        "audio_stt": engine.audio_fallback.status(),
+    }
 
 
 @app.get(version_string("/runtime/status"))
@@ -315,25 +498,42 @@ async def clear_runtime_cache(request: Request):
     }
 
 
-@app.get(version_string("/models"))
-async def models(request: Request):
-    engine = _get_engine(request)
+def _model_api_info(engine: Engine) -> ModelInfo:
     protocol = engine.protocol
-    info = ModelInfo(id=engine.model_name)
-    if protocol:
-        info.tool_protocol = str(protocol.tool_call_format)
-        info.supports_tools = protocol.supports_tools
-        info.supports_reasoning = protocol.supports_reasoning
-    return {"object": "list", "data": [info.model_dump()]}
-
-
-@app.get(version_string("/model"))
-async def model(request: Request):
-    engine = _get_engine(request)
-    protocol = engine.protocol
-    info = ModelInfo(id=engine.model_name)
+    capabilities = engine.capabilities
+    info = ModelInfo(
+        id=engine.model_name,
+        modalities={
+            "input": capabilities.input_modalities,
+            "output": capabilities.output_modalities,
+        },
+        native_modalities={
+            "input": capabilities.native_input_modalities,
+            "output": capabilities.output_modalities,
+        },
+        fallback_modalities={
+            "input": capabilities.fallback_input_modalities,
+            "output": [],
+        },
+        fallback_model=(
+            str(engine.model.active_model_path)
+            if engine.model.active_model_path != engine.config.model_path
+            else None
+        ),
+    )
     if protocol:
         info.tool_protocol = str(protocol.tool_call_format)
         info.supports_tools = protocol.supports_tools
         info.supports_reasoning = protocol.supports_reasoning
     return info
+
+
+@app.get(version_string("/models"))
+async def models(request: Request):
+    engine = _get_engine(request)
+    return {"object": "list", "data": [_model_api_info(engine).model_dump()]}
+
+
+@app.get(version_string("/model"))
+async def model(request: Request):
+    return _model_api_info(_get_engine(request))

@@ -15,6 +15,8 @@ It is designed to run as an ARC-managed service. Applications and other ARC serv
 - [API Reference](#api-reference)
 - [Context and Token Management](#context-and-token-management)
 - [Streaming and Tool Calls](#streaming-and-tool-calls)
+- [Multimodal Inputs](#multimodal-inputs)
+- [Runtime Content Processing](#runtime-content-processing)
 - [Configuration](#configuration)
   - [Environment File](#environment-file)
   - [Model Configuration](#model-configuration)
@@ -37,10 +39,16 @@ Its responsibilities include:
 - Context-window validation and overflow handling.
 - Serialized inference execution.
 - Streaming text, reasoning, and native tool-call events.
+- Native image input through llama.cpp multimodal chat handlers when a compatible projector is configured.
+- Native audio/video input through explicitly registered backend adapters.
+- Moonshine CPU speech-to-text fallback when the active backend has no native audio input.
+- Timestamped FFmpeg frame extraction for video when native video input is unavailable.
+- Deterministic content normalization, deduplication, and extractive compression primitives.
 - Model and runtime resource monitoring.
 - Optional dedicated embedding-model support.
 
 The runtime exposes an OpenAI-compatible HTTP interface with additional endpoints for model metadata, tokenization, context inspection, and runtime monitoring.
+OpenAI-style chat and completion requests default to non-streaming responses and `reasoning_effort="none"`; clients opt into SSE with `"stream": true`, or explicitly request reasoning with `"reasoning_effort": "auto"`/`"on"`. Dedicated document embeddings are split into bounded chunks when `input_type="document"`, then combined into one token-weighted vector per input. Raw/query inputs that exceed the safe embedding limit return a clear 400 error.
 
 ## Architecture
 
@@ -120,11 +128,15 @@ The OpenAPI schema is available at:
 http://127.0.0.1:7842/openapi.json
 ```
 
+The `/v1` HTTP API uses OpenAI-compatible request fields. The Python inference client exposes its own method arguments (for example, `max_output_tokens` in the client example below); use the API schema at `/openapi.json` as the source of truth for direct HTTP requests.
+
 The versioned API root is:
 
 ```text
 http://127.0.0.1:7842/v1
 ```
+
+For deployment checks, request `GET /v1/runtime/version`. It reports the source module loaded by the running service and whether the four OpenAI routes (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`) are registered. Use this endpoint after updating the Core-managed service to check that the new package is actually running.
 
 You can use the API directly through HTTP or connect through the ARC inference client.
 
@@ -171,18 +183,21 @@ The client and runtime are separate components: the runtime provides inference r
 
 All inference endpoints are available under `/v1`.
 
-| Method | Endpoint | Purpose |
-|---|---|---|
-| POST | `/chat/completions` | Chat inference, streaming, and tool calls |
-| POST | `/completions` | Text completion |
-| POST | `/embeddings` | Generate embeddings |
-| POST | `/tokenize` | Token counts and optional token IDs |
-| POST | `/context/inspect` | Inspect the rendered prompt and context budget |
-| GET | `/model` | Active model metadata and capabilities |
-| GET | `/models` | Model listing |
-| GET | `/runtime/status` | Runtime, queue, and KV status |
-| GET | `/runtime/memory` | Process RAM and NVIDIA GPU memory |
-| POST | `/runtime/cache/clear` | Clear the active KV sequence contents |
+| Method | Endpoint                | Purpose                                                          |
+| ------ | ----------------------- | ---------------------------------------------------------------- |
+| POST   | `/chat/completions`     | Chat inference, streaming, and tool calls                        |
+| POST   | `/completions`          | Text completion                                                  |
+| POST   | `/embeddings`           | Generate embeddings                                              |
+| POST   | `/tokenize`             | Token counts and optional token IDs                              |
+| POST   | `/context/inspect`      | Inspect the rendered prompt and context budget                   |
+| POST   | `/content/process`      | Normalize, deduplicate, and extractively process text/JSON       |
+| GET    | `/runtime/capabilities` | Active model, native and fallback modalities                     |
+| GET    | `/model`                | Active model metadata and capabilities                           |
+| GET    | `/models`               | Model listing                                                    |
+| GET    | `/runtime/status`       | Runtime, queue, KV and audio-STT status                          |
+| GET    | `/runtime/version`      | Loaded API source path and OpenAI route-registration diagnostics |
+| GET    | `/runtime/memory`       | Process RAM and NVIDIA GPU memory                                |
+| POST   | `/runtime/cache/clear`  | Clear the active KV sequence contents                            |
 
 `POST /chat/context` is retained as a hidden-schema compatibility alias for `/context/inspect`.
 
@@ -198,7 +213,7 @@ curl http://127.0.0.1:7842/v1/chat/completions \
         "content": "Explain local inference."
       }
     ],
-    "max_output_tokens": 512,
+    "max_tokens": 512,
     "stream": false
   }'
 ```
@@ -264,6 +279,143 @@ A streamed tool call is not executable until its complete outer tool-call closin
 
 Clients must only execute accumulated tool calls after the stream confirms `finish_reason="tool_calls"`. Partial tool-call deltas must not be executed.
 
+## Multimodal Inputs
+
+The runtime accepts OpenAI-shaped multimodal message parts in `/v1/chat/completions`. The active model/backend determines which modalities are native. The runtime does not infer native audio or video support from a model name or GGUF metadata alone. FFmpeg is invoked with a restricted protocol whitelist so uploaded playlists or containers cannot make it fetch arbitrary network resources.
+
+### Images
+
+Image input uses the standard `image_url` content part. For llama.cpp GGUF models that require a multimodal projector, configure `ARC_RUNTIME_MMPROJ_PATH` with the matching `mmproj` GGUF. When exactly one `*mmproj*.gguf` file is next to the model, `ARC_RUNTIME_MULTIMODAL_MODE=auto` can discover it automatically.
+
+```json
+{
+  "model": "loaded-model-name",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "Describe this picture." },
+        {
+          "type": "image_url",
+          "image_url": { "url": "data:image/png;base64,BASE64_DATA" }
+        }
+      ]
+    }
+  ],
+  "max_tokens": 512,
+  "stream": false
+}
+```
+
+The runtime validates MIME types and configured byte limits before handing image data to the native chat handler. Actual image token/embedding consumption is backend- and image-dependent; `ARC_RUNTIME_IMAGE_TOKEN_RESERVATION` is a conservative context-budget reservation, not an exact vision-token counter.
+
+### Audio
+
+If the loaded backend registers native audio input, audio parts are passed to that adapter. Otherwise, the runtime uses Moonshine Voice as a CPU speech-to-text fallback: FFmpeg decodes audio to mono float PCM, Moonshine transcribes it, and the transcript is inserted as text with source metadata. The `moonshine-voice` dependency is installed with the runtime. Model weights are downloaded lazily on the first audio request and cached on disk, so service startup does not wait for a model download. Only one language model stays loaded at a time; switching languages unloads the previous model but keeps its files cached.
+
+Set `ARC_RUNTIME_AUDIO_LANGUAGE` to the default language and optionally list additional allowed languages in `ARC_RUNTIME_AUDIO_LANGUAGES`. The default lightweight architecture is `tiny-streaming`. OpenAI-shaped audio content can include the ARC extension `language` field to select a language for an individual part. This is language selection, not automatic language identification: select the known language explicitly for reliable results.
+
+Supported request part shapes include OpenAI-style `input_audio` and the ARC `audio_url` extension. Add the ARC `language` field when the language is known; this selects the corresponding language model instead of relying on automatic language detection:
+
+```json
+{
+  "role": "user",
+  "content": [
+    { "type": "text", "text": "Summarize this recording." },
+    {
+      "type": "input_audio",
+      "input_audio": {
+        "data": "BASE64_WAV_DATA",
+        "format": "wav",
+        "language": "de"
+      }
+    }
+  ]
+}
+```
+
+Configure automatic language-specific model downloads in the ARC service `.env` file:
+
+```dotenv
+ARC_RUNTIME_AUDIO_LANGUAGE=de
+ARC_RUNTIME_AUDIO_LANGUAGES=de,en
+ARC_RUNTIME_AUDIO_MODEL_ARCH=tiny-streaming
+ARC_RUNTIME_AUDIO_MODEL_CACHE_PATH=~/.cache/arc/moonshine
+ARC_RUNTIME_AUDIO_AUTO_DOWNLOAD=true
+```
+
+`tiny-streaming` is the lightweight default (34M parameters for English and German). German also has a more accurate 123M `small-streaming` option (published benchmark WER: 7.5% vs. 12.0% for tiny-streaming). Korean and Ukrainian currently have no streaming checkpoint; the runtime maps the lightweight default to their available tiny/base models. Those two legacy non-streaming model families have separate Community License terms, so check the current [license](https://moonshine-voice.readthedocs.io/en/stable/license/) before enabling them, especially for commercial use. The runtime downloads only the model for the requested language, on first use, then reuses the cached files. The currently published Moonshine STT language catalog includes English, German, Spanish, Arabic, Japanese, Mandarin, Tagalog, Vietnamese, Korean, and Ukrainian. See the [available models and benchmarks](https://github.com/moonshine-ai/moonshine/blob/main/docs/models/available-models.md), [Transcriber API](https://moonshine-voice.readthedocs.io/en/stable/api/classes/), and [download instructions](https://moonshine-voice.readthedocs.io/en/stable/using/downloading-models/).
+
+To use a pre-downloaded model for the default language, set `ARC_RUNTIME_MOONSHINE_MODEL_PATH`; the automatic cache remains available for other configured languages. The runtime uses CPU execution for this fallback.
+
+### Video
+
+Video input uses the ARC `video_url` content part. If a native video adapter is registered, the adapter receives the validated video payload. Otherwise, the runtime requires native image support and FFmpeg, samples a bounded number of frames, labels each frame with its timestamp, and routes the extracted audio track through native audio or Moonshine when available.
+
+```json
+{
+  "role": "user",
+  "content": [
+    { "type": "text", "text": "Summarize this clip." },
+    {
+      "type": "video_url",
+      "video_url": {
+        "url": "data:video/mp4;base64,BASE64_VIDEO_DATA",
+        "fps": 1,
+        "max_frames": 8,
+        "language": "de"
+      }
+    }
+  ]
+}
+```
+
+The fallback is sampled-frame analysis, not continuous native video understanding. Set `ARC_RUNTIME_VIDEO_FPS` and `ARC_RUNTIME_VIDEO_MAX_FRAMES` to control its resource usage.
+
+### Native audio/video backend adapters
+
+Native audio/video model support is extensible through Python entry points in the `arc_v2_inference_runtime.native_adapters` group. An adapter factory receives `config`, `model_path`, and `base_chat_handler`, and returns an object that explicitly provides:
+
+- `chat_handler`: the final llama.cpp chat handler;
+- `input_modalities`: the supported input modalities, such as `{"audio"}` or `{"audio", "video"}`;
+- optionally `output_modalities` and `prepare_messages(messages)`.
+
+The adapter must actually process the declared modality. A metadata declaration alone is not enough for the runtime to advertise native support. The generic runtime never guesses that an arbitrary GGUF supports native audio/video.
+
+### Media URL security
+
+Inline `data:` URLs are supported by default. Remote media URL fetching is disabled by default; enable `ARC_RUNTIME_ALLOW_REMOTE_MEDIA=true` only when the runtime is used in a trusted environment. The runtime accepts HTTPS only for remote media, rejects redirects, blocks private/reserved IP resolutions, and enforces byte limits. The safest integration for local ARC applications is to upload media through the client and submit bounded inline data or a trusted asset reference supported by a future client/runtime asset API.
+
+## Runtime Content Processing
+
+`POST /v1/content/process` provides deterministic, low-cost primitives. It does not replace the client-side document ingestion, AST/Tree-sitter processing, embedding similarity, or agent context archive. It accepts plain text or JSON and returns processed content, exact/near-duplicate metadata, source SHA-256, reduction statistics, and warnings.
+
+Example:
+
+```json
+{
+  "content_type": "text",
+  "profile": "agent",
+  "compression_level": 2,
+  "content": "Repeated observation.\n\nRepeated observation.\n\nUnique result."
+}
+```
+
+The six compression levels are:
+
+| Level | Behavior                                                                                                                                          |
+| ----: | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+|     0 | Raw input, unchanged byte-for-byte at the text level                                                                                              |
+|     1 | Safe Unicode/newline/whitespace normalization; JSON is compactly serialized                                                                       |
+|     2 | Exact text-block deduplication with occurrence metadata; JSON deduplicates repeated object records but preserves repeated scalar values and order |
+|     3 | Level 2 plus near-duplicate grouping using token-shingle Jaccard similarity                                                                       |
+|     4 | More aggressive lexical information-density filtering                                                                                             |
+|     5 | Maximum lexical filtering; highly lossy and not semantic understanding                                                                            |
+
+For text deduplication, one original passage remains and a repetition annotation is appended. JSON duplicates are represented in the `repetitions` sidecar rather than by inserting non-JSON comments into the data. Exact block positions and occurrence counts are retained in that metadata.
+
+The runtime deliberately preserves code verbatim at all levels. Language-aware code compression requires AST/Tree-sitter processing and belongs in the inference client. Semantic document compression, query-aware ranking, embedding-based duplicate detection, and agent-history compaction also belong in the client. The runtime does not archive input sources: callers must retain the original content when `source_required_for_recovery` is true. Level 4/5 output can discard relevant information and should never replace the source of truth.
+
 ## Configuration
 
 The runtime reads its environment variables from ARC's environment configuration.
@@ -296,6 +448,37 @@ ARC_RUNTIME_N_GPU_LAYERS=auto
 ARC_RUNTIME_N_BATCH=256
 ARC_RUNTIME_N_THREADS=0
 
+# Optional model fallback and multimodal projector
+ARC_RUNTIME_FALLBACK_MODEL_PATH=
+ARC_RUNTIME_MMPROJ_PATH=/absolute/path/to/mmproj-model.gguf
+ARC_RUNTIME_FALLBACK_MMPROJ_PATH=
+ARC_RUNTIME_MULTIMODAL_MODE=auto
+ARC_RUNTIME_MMPROJ_USE_GPU=true
+
+# Audio fallback (model weights auto-download on first use)
+ARC_RUNTIME_AUDIO_LANGUAGE=de
+ARC_RUNTIME_AUDIO_LANGUAGES=de,en
+ARC_RUNTIME_AUDIO_MODEL_ARCH=tiny-streaming
+ARC_RUNTIME_AUDIO_MODEL_CACHE_PATH=~/.cache/arc/moonshine
+ARC_RUNTIME_AUDIO_AUTO_DOWNLOAD=true
+# Optional pre-downloaded model for the default language only
+ARC_RUNTIME_MOONSHINE_MODEL_PATH=
+ARC_RUNTIME_MOONSHINE_MODEL_ARCH=tiny-streaming
+
+# Media limits and video fallback
+ARC_RUNTIME_ALLOW_REMOTE_MEDIA=false
+ARC_RUNTIME_MAX_IMAGE_BYTES=20971520
+ARC_RUNTIME_MAX_AUDIO_BYTES=104857600
+ARC_RUNTIME_MAX_VIDEO_BYTES=524288000
+ARC_RUNTIME_FFMPEG_PATH=ffmpeg
+ARC_RUNTIME_VIDEO_FPS=1.0
+ARC_RUNTIME_VIDEO_MAX_FRAMES=8
+
+# Conservative context reservations for non-text inputs
+ARC_RUNTIME_IMAGE_TOKEN_RESERVATION=1024
+ARC_RUNTIME_AUDIO_TOKEN_RESERVATION=2048
+ARC_RUNTIME_VIDEO_TOKEN_RESERVATION=4096
+
 # KV cache and performance
 ARC_RUNTIME_FLASH_ATTN=true
 ARC_RUNTIME_KV_CACHE_TYPE_K=f16
@@ -325,48 +508,77 @@ Environment variables must be set before ARC starts the service. Restart ARC aft
 
 ### Model Configuration
 
-| Variable | Default | Description |
-|---|---:|---|
-| `ARC_RUNTIME_MODEL_PATH` | `~/arc/models/...` | Path to the main GGUF model |
-| `ARC_RUNTIME_N_GPU_LAYERS` | `auto` | Number of model layers offloaded to the GPU; `auto` estimates a suitable value |
-| `ARC_RUNTIME_N_CTX` | `8192` | Model context window |
-| `ARC_RUNTIME_N_BATCH` | `256` | Prompt-processing batch size |
-| `ARC_RUNTIME_N_THREADS` | `0` | CPU threads; `0` lets llama.cpp decide |
+| Variable                           |            Default | Description                                                                                                                                               |
+| ---------------------------------- | -----------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ARC_RUNTIME_MODEL_PATH`           | `~/arc/models/...` | Path to the main GGUF model                                                                                                                               |
+| `ARC_RUNTIME_N_GPU_LAYERS`         |             `auto` | Number of model layers offloaded to the GPU; `auto` estimates a suitable value                                                                            |
+| `ARC_RUNTIME_N_CTX`                |             `8192` | Model context window                                                                                                                                      |
+| `ARC_RUNTIME_N_BATCH`              |              `256` | Prompt-processing batch size                                                                                                                              |
+| `ARC_RUNTIME_N_THREADS`            |                `0` | CPU threads; `0` lets llama.cpp decide                                                                                                                    |
+| `ARC_RUNTIME_FALLBACK_MODEL_PATH`  |              empty | Optional GGUF loaded only if startup loading of the primary model fails                                                                                   |
+| `ARC_RUNTIME_MMPROJ_PATH`          |              empty | Optional matching multimodal projector GGUF for the primary model                                                                                         |
+| `ARC_RUNTIME_FALLBACK_MMPROJ_PATH` |              empty | Projector used with the startup fallback model                                                                                                            |
+| `ARC_RUNTIME_MULTIMODAL_MODE`      |             `auto` | `auto` enables configured adapters and falls back to text when unavailable; `required` requires a native handler; `off` disables native modality handlers |
+| `ARC_RUNTIME_MMPROJ_USE_GPU`       |             `true` | Allow the MTMD projector handler to use GPU processing                                                                                                    |
 
 The configured model path must point to an existing GGUF file.
 
 ### Performance and Context
 
-| Variable | Default | Description |
-|---|---:|---|
-| `ARC_RUNTIME_FLASH_ATTN` | `true` | Enable Flash Attention when supported by the backend |
-| `ARC_RUNTIME_KV_CACHE_TYPE_K` | `f16` | KV cache key format: `f16`, `q8_0`, or `q4_0` |
-| `ARC_RUNTIME_KV_CACHE_TYPE_V` | `f16` | KV cache value format: `f16`, `q8_0`, or `q4_0` |
-| `ARC_RUNTIME_GEN_TIMEOUT_S` | `300` | Maximum generation operation timeout in seconds |
-| `ARC_RUNTIME_CONTEXT_SAFETY_MARGIN` | `16` | Reserved safety margin in context tokens |
-| `ARC_RUNTIME_MAX_OUTPUT_TOKENS` | `3072` | Default generation budget for ordinary output |
-| `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS` | `4096` | Default generation budget for tool-enabled requests |
+| Variable                            | Default | Description                                          |
+| ----------------------------------- | ------: | ---------------------------------------------------- |
+| `ARC_RUNTIME_FLASH_ATTN`            |  `true` | Enable Flash Attention when supported by the backend |
+| `ARC_RUNTIME_KV_CACHE_TYPE_K`       |   `f16` | KV cache key format: `f16`, `q8_0`, or `q4_0`        |
+| `ARC_RUNTIME_KV_CACHE_TYPE_V`       |   `f16` | KV cache value format: `f16`, `q8_0`, or `q4_0`      |
+| `ARC_RUNTIME_GEN_TIMEOUT_S`         |   `300` | Maximum generation operation timeout in seconds      |
+| `ARC_RUNTIME_CONTEXT_SAFETY_MARGIN` |    `16` | Reserved safety margin in context tokens             |
+| `ARC_RUNTIME_MAX_OUTPUT_TOKENS`     |  `3072` | Default generation budget for ordinary output        |
+| `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS`  |  `4096` | Default generation budget for tool-enabled requests  |
 
 The `auto` GPU-layer setting estimates offloading based on available VRAM and model information. Set an integer to use a fixed number of layers.
 
 Quantized KV cache formats can reduce memory consumption, but they may affect inference performance or numerical fidelity. Use formats supported by the installed llama.cpp backend.
 
+### Multimodal and Audio Configuration
+
+| Variable                              |                  Default | Description                                                                                       |
+| ------------------------------------- | -----------------------: | ------------------------------------------------------------------------------------------------- |
+| `ARC_RUNTIME_AUDIO_LANGUAGE`          |                     `en` | Default STT language (ISO code, e.g. `de`)                                                        |
+| `ARC_RUNTIME_AUDIO_LANGUAGES`         |                    empty | Additional allowed languages, comma-separated (e.g. `de,en`); default language is always included |
+| `ARC_RUNTIME_AUDIO_MODEL_ARCH`        |         `tiny-streaming` | STT model size; `tiny-streaming` is the lightweight default                                       |
+| `ARC_RUNTIME_AUDIO_MODEL_CACHE_PATH`  | `~/.cache/arc/moonshine` | Cache root for automatically downloaded STT models                                                |
+| `ARC_RUNTIME_AUDIO_AUTO_DOWNLOAD`     |                   `true` | Download the requested language model lazily on its first audio request                           |
+| `ARC_RUNTIME_MOONSHINE_MODEL_PATH`    |                    empty | Optional pre-downloaded model directory for the default language                                  |
+| `ARC_RUNTIME_MOONSHINE_MODEL_ARCH`    |         `tiny-streaming` | Architecture of the manually supplied legacy model path                                           |
+| `ARC_RUNTIME_ALLOW_REMOTE_MEDIA`      |                  `false` | Allow fetching HTTPS media URLs; disabled by default                                              |
+| `ARC_RUNTIME_MAX_IMAGE_BYTES`         |               `20971520` | Maximum image input size (20 MiB)                                                                 |
+| `ARC_RUNTIME_MAX_AUDIO_BYTES`         |              `104857600` | Maximum audio input size (100 MiB)                                                                |
+| `ARC_RUNTIME_MAX_VIDEO_BYTES`         |              `524288000` | Maximum video input size (500 MiB)                                                                |
+| `ARC_RUNTIME_FFMPEG_PATH`             |                 `ffmpeg` | FFmpeg executable used for audio decoding and video frame extraction                              |
+| `ARC_RUNTIME_VIDEO_FPS`               |                    `1.0` | Default frame sampling rate for video fallback (0.1–2.0)                                          |
+| `ARC_RUNTIME_VIDEO_MAX_FRAMES`        |                      `8` | Maximum number of frames extracted from one video (1–32)                                          |
+| `ARC_RUNTIME_IMAGE_TOKEN_RESERVATION` |                   `1024` | Conservative token budget reserved per image                                                      |
+| `ARC_RUNTIME_AUDIO_TOKEN_RESERVATION` |                   `2048` | Conservative token budget reserved per native audio part                                          |
+| `ARC_RUNTIME_VIDEO_TOKEN_RESERVATION` |                   `4096` | Conservative token budget reserved per native video part                                          |
+
+Install FFmpeg separately. `moonshine-voice` is a runtime dependency; model assets are downloaded lazily based on the configured language and cached on disk. Set a short explicit language allowlist to keep storage use predictable. Korean and Ukrainian are available only through older non-streaming models at present; consult the upstream model table for current accuracy and licensing details. If neither a native audio adapter nor the STT fallback is available, audio input returns a clear error rather than being silently ignored.
+
 ### Generation and Sampling
 
-| Variable | Default | Description |
-|---|---:|---|
-| `ARC_RUNTIME_TOOL_PROTOCOL` | `auto` | Tool protocol detection or selection |
-| `ARC_RUNTIME_GRAMMAR_CONSTRAINED_TOOLS` | `false` | Constrain supported native tool-call output with a grammar |
-| `ARC_RUNTIME_STOP_SEQUENCES` | empty | Comma-separated stop sequences |
-| `ARC_RUNTIME_SAMPLING_TEMPERATURE` | `0.7` | Default sampling temperature |
-| `ARC_RUNTIME_SAMPLING_TOP_P` | `0.8` | Default nucleus sampling value |
-| `ARC_RUNTIME_SAMPLING_TOP_K` | `20` | Default top-k sampling value |
-| `ARC_RUNTIME_SAMPLING_MIN_P` | `0.0` | Default minimum probability sampling value |
-| `ARC_RUNTIME_SAMPLING_REPEAT_PENALTY` | `1.0` | Repetition penalty |
-| `ARC_RUNTIME_SAMPLING_TEMPERATURE_THINKING` | `0.6` | Temperature used in thinking mode |
-| `ARC_RUNTIME_SAMPLING_TOP_P_THINKING` | `0.95` | Top-p used in thinking mode |
-| `ARC_RUNTIME_SAMPLING_TOP_K_THINKING` | `20` | Top-k used in thinking mode |
-| `ARC_RUNTIME_SAMPLING_MIN_P_THINKING` | `0.0` | Min-p used in thinking mode |
+| Variable                                    | Default | Description                                                |
+| ------------------------------------------- | ------: | ---------------------------------------------------------- |
+| `ARC_RUNTIME_TOOL_PROTOCOL`                 |  `auto` | Tool protocol detection or selection                       |
+| `ARC_RUNTIME_GRAMMAR_CONSTRAINED_TOOLS`     | `false` | Constrain supported native tool-call output with a grammar |
+| `ARC_RUNTIME_STOP_SEQUENCES`                |   empty | Comma-separated stop sequences                             |
+| `ARC_RUNTIME_SAMPLING_TEMPERATURE`          |   `0.7` | Default sampling temperature                               |
+| `ARC_RUNTIME_SAMPLING_TOP_P`                |   `0.8` | Default nucleus sampling value                             |
+| `ARC_RUNTIME_SAMPLING_TOP_K`                |    `20` | Default top-k sampling value                               |
+| `ARC_RUNTIME_SAMPLING_MIN_P`                |   `0.0` | Default minimum probability sampling value                 |
+| `ARC_RUNTIME_SAMPLING_REPEAT_PENALTY`       |   `1.0` | Repetition penalty                                         |
+| `ARC_RUNTIME_SAMPLING_TEMPERATURE_THINKING` |   `0.6` | Temperature used in thinking mode                          |
+| `ARC_RUNTIME_SAMPLING_TOP_P_THINKING`       |  `0.95` | Top-p used in thinking mode                                |
+| `ARC_RUNTIME_SAMPLING_TOP_K_THINKING`       |    `20` | Top-k used in thinking mode                                |
+| `ARC_RUNTIME_SAMPLING_MIN_P_THINKING`       |   `0.0` | Min-p used in thinking mode                                |
 
 Request-level sampling parameters can override the runtime defaults where supported by the API.
 
@@ -374,15 +586,15 @@ Request-level sampling parameters can override the runtime defaults where suppor
 
 Embeddings use a dedicated model configuration. The embedding model is loaded lazily when the first embedding request is received.
 
-| Variable | Default | Description |
-|---|---:|---|
-| `ARC_RUNTIME_EMBEDDING_MODEL_PATH` | empty | Dedicated embedding GGUF path; disabled when empty |
-| `ARC_RUNTIME_EMBEDDING_POOLING` | `last` | Pooling strategy: `unspecified`, `mean`, `cls`, or `last` |
-| `ARC_RUNTIME_EMBEDDING_N_CTX` | `8192` | Embedding model context window |
-| `ARC_RUNTIME_EMBEDDING_N_BATCH` | `2048` | Embedding batch size |
-| `ARC_RUNTIME_EMBEDDING_N_GPU_LAYERS` | `auto` | Embedding model GPU layers |
-| `ARC_RUNTIME_EMBEDDING_FORMAT` | `qwen3` | Input formatting: `qwen3` or `plain` |
-| `ARC_RUNTIME_EMBEDDING_NORMALIZE` | `true` | Normalize returned embedding vectors |
+| Variable                                 | Default | Description                                                                |
+| ---------------------------------------- | ------: | -------------------------------------------------------------------------- |
+| `ARC_RUNTIME_EMBEDDING_MODEL_PATH`       |   empty | Dedicated embedding GGUF path; disabled when empty                         |
+| `ARC_RUNTIME_EMBEDDING_POOLING`          |  `last` | Pooling strategy: `unspecified`, `mean`, `cls`, or `last`                  |
+| `ARC_RUNTIME_EMBEDDING_N_CTX`            |  `8192` | Embedding model context window                                             |
+| `ARC_RUNTIME_EMBEDDING_N_BATCH`          |  `2048` | Embedding batch size                                                       |
+| `ARC_RUNTIME_EMBEDDING_N_GPU_LAYERS`     |  `auto` | Embedding model GPU layers                                                 |
+| `ARC_RUNTIME_EMBEDDING_FORMAT`           | `qwen3` | Input formatting: `qwen3` or `plain`                                       |
+| `ARC_RUNTIME_EMBEDDING_NORMALIZE`        |  `true` | Normalize returned embedding vectors                                       |
 | `ARC_RUNTIME_EMBEDDING_FALLBACK_TO_CHAT` | `false` | Explicitly allow a second copy of the chat model to be used for embeddings |
 
 The recommended configuration is to use a dedicated embedding model instead of loading another copy of the chat model.
@@ -393,10 +605,10 @@ When no embedding model is configured, embedding requests return an error rather
 
 ### Debugging
 
-| Variable | Default | Description |
-|---|---:|---|
-| `ARC_RUNTIME_DEBUG` | `true` | Enable runtime and parser debug tracing |
-| `ARC_RUNTIME_VERBOSE` | `false` | Enable verbose llama.cpp logging |
+| Variable              | Default | Description                             |
+| --------------------- | ------: | --------------------------------------- |
+| `ARC_RUNTIME_DEBUG`   |  `true` | Enable runtime and parser debug tracing |
+| `ARC_RUNTIME_VERBOSE` | `false` | Enable verbose llama.cpp logging        |
 
 Debug tracing can expose detailed prompt and parser information. Disable it during normal operation unless troubleshooting requires it.
 
@@ -423,3 +635,5 @@ The runtime does not expose remote model load or unload endpoints. Model resourc
 The runtime currently exposes no authentication or per-client authorization.
 
 It binds to `127.0.0.1` by default and is intended for local use. Do not expose the API directly to an external network. Use an authenticated gateway and suitable access controls if remote access is required.
+
+Remote media fetching is disabled by default. Only enable it for trusted clients; base64/inline data URLs or a controlled client-side upload flow are preferred. Always keep media byte limits configured, and treat FFmpeg and model handlers as parsers of untrusted input.

@@ -1,6 +1,6 @@
 [project]
 name = "arc-v2-inference-runtime"
-version = "0.3.5"
+version = "0.3.10"
 description = "Arc-V2's backend inference server runtime."
 readme = "README.md"
 authors = [{ name = "PauWol", email = "paul22wof@proton.me" }]
@@ -12,6 +12,7 @@ dependencies = [
     "gguf>=0.19.0",
     "jinja2>=3.1.6",
     "llama-cpp-python",
+    "moonshine-voice>=0.1.6",
     "pydantic>=2.13.5",
     "uvicorn>=0.54.0",
 ]

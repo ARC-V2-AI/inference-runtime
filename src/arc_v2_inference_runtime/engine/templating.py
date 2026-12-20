@@ -8,7 +8,15 @@ from typing import Any
 
 import jinja2
 
-from arc_v2_inference_runtime.types import ChatMessage, Tool
+from arc_v2_inference_runtime.types import (
+    AudioURLContentPart,
+    ChatMessage,
+    ImageURLContentPart,
+    InputAudioContentPart,
+    TextContentPart,
+    Tool,
+    VideoURLContentPart,
+)
 
 _FALLBACK_TEMPLATE = """\
 {%- for message in messages %}
@@ -41,6 +49,42 @@ def _safe_json_loads(value: Any) -> dict[str, Any]:
         return {}
 
     return parsed
+
+
+def _content_for_template(content: Any) -> str:
+    """Return a safe text view used only for prompt inspection/counting.
+
+    Actual image inference is sent as structured content through MTMDChatHandler;
+    these markers are not used as a substitute for media embeddings.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content)
+    rendered: list[str] = []
+    for part in content:
+        if isinstance(part, TextContentPart):
+            rendered.append(part.text)
+        elif isinstance(part, ImageURLContentPart):
+            rendered.append("[image input]")
+        elif isinstance(part, (InputAudioContentPart, AudioURLContentPart)):
+            rendered.append("[audio input]")
+        elif isinstance(part, VideoURLContentPart):
+            rendered.append("[video input]")
+        elif isinstance(part, dict):
+            kind = part.get("type")
+            if kind == "text":
+                rendered.append(str(part.get("text", "")))
+            elif kind in {"image_url", "image"}:
+                rendered.append("[image input]")
+            elif kind in {"input_audio", "audio_url"}:
+                rendered.append("[audio input]")
+            elif kind == "video_url":
+                rendered.append("[video input]")
+    return "\n".join(rendered)
+
 
 def _raise_exception(message: str) -> None:
     raise jinja2.exceptions.TemplateError(message)
@@ -85,7 +129,7 @@ class ChatTemplateRenderer:
         for m in messages:
             msg: dict[str, Any] = {
                 "role": m.role,
-                "content": m.content or "",
+                "content": _content_for_template(m.content),
                 "name": m.name,
                 "tool_call_id": m.tool_call_id,
                 "reasoning_content": m.reasoning_content,

@@ -12,7 +12,9 @@ cancellation and queueing.
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
+import json
 import logging
 import math
 import threading
@@ -38,21 +40,35 @@ from arc_v2_inference_runtime.engine.agentic_parsing import (
     AgenticStreamParser,
     ToolCallFragment,
 )
-from arc_v2_inference_runtime.engine.parsing import ParsedEvent, StreamParser
-from arc_v2_inference_runtime.engine.config import EngineConfig, _auto_gpu_layers
+from arc_v2_inference_runtime.engine.audio import MoonshineAudioFallback
+from arc_v2_inference_runtime.engine.chat_compat import (
+    create_chat_completion_compatible,
+)
+from arc_v2_inference_runtime.engine.config import (
+    EngineConfig,
+    _auto_embedding_gpu_layers,
+)
 from arc_v2_inference_runtime.engine.context_manager import (
     ContextFit,
-    ContextLengthError,
     fit_chat_context,
     validate_prompt_fits,
 )
+from arc_v2_inference_runtime.engine.grammar import build_tool_call_grammar
 from arc_v2_inference_runtime.engine.model import Model
 from arc_v2_inference_runtime.engine.model_types import (
     ModelProtocol,
     ReasoningFormat,
     ToolCallFormat,
 )
-from arc_v2_inference_runtime.engine.grammar import build_tool_call_grammar
+from arc_v2_inference_runtime.engine.multimodal import (
+    count_audio_parts,
+    count_image_parts,
+    count_video_parts,
+    has_native_multimodal_parts,
+    messages_for_native_chat,
+    prepare_messages,
+)
+from arc_v2_inference_runtime.engine.parsing import ParsedEvent, StreamParser
 from arc_v2_inference_runtime.engine.queue import RequestQueue
 from arc_v2_inference_runtime.types import (
     ChatRequest,
@@ -71,7 +87,9 @@ class _EmbeddingLlama(Llama):
     as a real token, so only the Qwen3-configured embedding instance enables it.
     """
 
-    def __init__(self, *args: Any, parse_special_tokens: bool = False, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, parse_special_tokens: bool = False, **kwargs: Any
+    ) -> None:
         self._arc_parse_special_tokens = parse_special_tokens
         super().__init__(*args, **kwargs)
 
@@ -102,6 +120,8 @@ class GenerationChunk:
     finish_reason: str | None = None
     warning: str | None = None
     usage: dict[str, int] | None = None
+    audio: dict[str, Any] | None = None
+    audio_transcript: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +153,19 @@ class Engine:
         # context. The request queue serializes them; this lock protects native
         # context access while a generation iterator is active.
         self._model_access_lock = threading.RLock()
+        self._audio_fallback = MoonshineAudioFallback(
+            model_path=config.moonshine_model_path,
+            model_arch=(
+                config.moonshine_model_arch
+                if config.moonshine_model_path is not None
+                else config.audio_model_arch
+            ),
+            ffmpeg_path=config.ffmpeg_path,
+            default_language=config.audio_language,
+            allowed_languages=config.audio_languages,
+            model_cache_path=config.audio_model_cache_path,
+            auto_download=config.audio_auto_download,
+        )
 
         if config.debug_trace:
             logger.setLevel(logging.DEBUG)
@@ -175,13 +208,26 @@ class Engine:
         return self._model
 
     @property
+    def capabilities(self):
+        return self.model.capabilities
+
+    @property
+    def audio_fallback(self) -> MoonshineAudioFallback:
+        return self._audio_fallback
+
+    @property
     def embedding_model_name(self) -> str:
         if self._embedding_model_name:
             return self._embedding_model_name
         if self.config.embedding_model_path is not None:
             return self.config.embedding_model_path.name
         if self.config.embedding_fallback_to_chat:
-            return Path(self.config.model_path).name
+            active = (
+                self._model.active_model_path
+                if self._model is not None
+                else self.config.model_path
+            )
+            return Path(active).name
         return "not-configured"
 
     def tokenize(
@@ -195,7 +241,9 @@ class Engine:
             text.encode("utf-8"), add_bos=add_bos, special=special
         )
 
-    def count_tokens(self, text: str, *, add_bos: bool = False, special: bool = True) -> int:
+    def count_tokens(
+        self, text: str, *, add_bos: bool = False, special: bool = True
+    ) -> int:
         return len(self.tokenize(text, add_bos=add_bos, special=special))
 
     def _request_context_limit(self, requested: int | None) -> int:
@@ -219,15 +267,11 @@ class Engine:
         being JSON-serializable by Starlette's standard JSON encoder.
         """
         context = self._prepare_chat(req)
-        prompt_tokens = int(
-            self.count_tokens(context.prompt, add_bos=True, special=True)
-        )
+        prompt_tokens = int(self._count_prompt_with_media(context.prompt, req.messages))
         output_tokens = int(context.max_output_tokens)
         safety_margin = int(self.config.context_safety_margin_tokens)
         context_window = self._request_context_limit(req.context_limit)
-        fits = bool(
-            prompt_tokens + output_tokens + safety_margin <= context_window
-        )
+        fits = bool(prompt_tokens + output_tokens + safety_margin <= context_window)
         return {
             "prompt_tokens": prompt_tokens,
             "max_output_tokens": output_tokens,
@@ -251,13 +295,21 @@ class Engine:
     def fit_chat_request(self, req: ChatRequest) -> ChatRequest:
         """Return a request that fits, pruning only older complete turns."""
         output_tokens = self._prepare_chat(req).max_output_tokens
+        media_reservations: dict[str, int] = {}
+
+        def render_for_fit(messages: list) -> str:
+            prompt = self._prepare_chat(
+                req.model_copy(update={"messages": messages})
+            ).prompt
+            media_reservations[prompt] = self._media_token_reservation(messages)
+            return prompt
+
         result: ContextFit = fit_chat_context(
             req.messages,
-            render=lambda messages: self._prepare_chat(
-                req.model_copy(update={"messages": messages})
-            ).prompt,
-            count_tokens=lambda prompt: self.count_tokens(
-                prompt, add_bos=True, special=True
+            render=render_for_fit,
+            count_tokens=lambda prompt: (
+                self.count_tokens(prompt, add_bos=True, special=True)
+                + media_reservations.get(prompt, 0)
             ),
             context_window=self._request_context_limit(req.context_limit),
             output_tokens=output_tokens,
@@ -304,13 +356,14 @@ class Engine:
         )
 
         return req.model_copy(update={"max_output_tokens": output_tokens})
-        
+
     async def clear_kv_cache(self) -> dict[str, Any]:
         """Clear the active shared sequence after all earlier queued work.
 
         This makes KV positions reusable; it does not deallocate the KV buffer
         or return its reserved VRAM to the operating system.
         """
+
         def _clear(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             if cancel_event.is_set():
                 return
@@ -319,7 +372,9 @@ class Engine:
                 yield {"cleared": True, "active_sequence_tokens": 0}
 
         result: dict[str, Any] | None = None
-        async for item in self._queue.submit(_clear, timeout_s=self.config.generation_timeout_s):
+        async for item in self._queue.submit(
+            _clear, timeout_s=self.config.generation_timeout_s
+        ):
             result = item
         if result is None:
             raise RuntimeError("KV-cache clear did not execute")
@@ -331,17 +386,24 @@ class Engine:
             "status": "ready" if loaded else "model_unloaded",
             "model": self.model_name,
             "model_loaded": loaded,
+            "model_path": str(self._model.active_model_path)
+            if loaded
+            else str(self.config.model_path),
+            "capabilities": self._model.capabilities.model_dump() if loaded else None,
             "context_window": int(self.config.n_ctx),
             "max_output_tokens": int(self.config.max_output_tokens),
             "max_tool_call_tokens": int(self.config.max_tool_call_tokens),
             "queue": self._queue.status(),
+            "audio_stt": self._audio_fallback.status(),
             "embedding_model": {
                 "loaded": self._embedding_model is not None,
                 "name": self.embedding_model_name,
             },
             "kv_cache": {
                 "mode": "ephemeral",
-                "active_sequence_tokens": int(self._model.instance.n_tokens) if loaded else 0,
+                "active_sequence_tokens": int(self._model.instance.n_tokens)
+                if loaded
+                else 0,
                 "type_k": str(self.config.kv_cache_type_k),
                 "type_v": str(self.config.kv_cache_type_v),
                 "allocated_buffer_released_on_clear": False,
@@ -365,22 +427,34 @@ class Engine:
         if shutil.which("nvidia-smi"):
             try:
                 output = subprocess.check_output(
-                    ["nvidia-smi", "--query-gpu=memory.total,memory.used,memory.free",
-                     "--format=csv,noheader,nounits"],
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=memory.total,memory.used,memory.free",
+                        "--format=csv,noheader,nounits",
+                    ],
                     timeout=3,
                     text=True,
                 )
                 for line in output.splitlines():
                     values = [int(part.strip()) for part in line.split(",")]
                     if len(values) == 3:
-                        gpu_memory.append({"total_mb": values[0], "used_mb": values[1], "free_mb": values[2]})
+                        gpu_memory.append(
+                            {
+                                "total_mb": values[0],
+                                "used_mb": values[1],
+                                "free_mb": values[2],
+                            }
+                        )
             except (OSError, subprocess.SubprocessError, ValueError):
                 logger.debug("Could not query NVIDIA memory", exc_info=True)
 
         loaded = self._model is not None and self._model.loaded
         model_file_bytes = 0
+        active_model_path = (
+            self._model.active_model_path if loaded else self.config.model_path
+        )
         try:
-            model_file_bytes = os.path.getsize(self.config.model_path)
+            model_file_bytes = os.path.getsize(active_model_path)
         except OSError:
             pass
         return {
@@ -388,6 +462,7 @@ class Engine:
             "gpu": gpu_memory,
             "model_file_bytes": model_file_bytes,
             "model_loaded": loaded,
+            "model_path": str(active_model_path),
             "embedding_model": {
                 "loaded": self._embedding_model is not None,
                 "name": self.embedding_model_name,
@@ -395,7 +470,9 @@ class Engine:
             },
             "gpu_scope": "device-wide nvidia-smi totals; may include other processes",
             "context_window_tokens": int(self.config.n_ctx),
-            "active_sequence_tokens": int(self._model.instance.n_tokens) if loaded else 0,
+            "active_sequence_tokens": int(self._model.instance.n_tokens)
+            if loaded
+            else 0,
             "kv_cache_types": {
                 "k": str(self.config.kv_cache_type_k),
                 "v": str(self.config.kv_cache_type_v),
@@ -444,11 +521,51 @@ class Engine:
                 logger.debug("Embedding model close failed", exc_info=True)
         self._embedding_model = None
         self._embedding_model_name = None
+        try:
+            self._audio_fallback.close()
+        except Exception:
+            logger.debug("Moonshine transcriber close failed", exc_info=True)
 
     async def unload(self) -> None:
         """Compatibility alias for callers using the old engine lifecycle."""
 
         await self.stop()
+
+    async def prepare_multimodal_request(self, req: ChatRequest) -> ChatRequest:
+        """Resolve uploaded/inline media into the model's supported inputs.
+
+        Native modalities are provided only by the active model/backend adapter.
+        The pinned llama-cpp-python handler supplies native image processing;
+        optional adapters may add native audio/video. Unsupported audio falls
+        back to Moonshine CPU STT; unsupported video is sampled into timestamped
+        image frames and its audio track is routed natively or transcribed.
+        """
+        has_parts = any(isinstance(message.content, list) for message in req.messages)
+        if not has_parts:
+            return req
+        prepared = await asyncio.to_thread(
+            prepare_messages,
+            req.messages,
+            config=self.config,
+            supports_images=self.model.supports_images,
+            supports_audio=self.model.supports_audio,
+            supports_video=self.model.supports_video,
+            audio_fallback=self._audio_fallback,
+        )
+        prepared = await asyncio.to_thread(self.model.prepare_native_messages, prepared)
+        return req.model_copy(update={"messages": prepared})
+
+    def _media_token_reservation(self, messages: list) -> int:
+        return (
+            count_image_parts(messages) * int(self.config.image_token_reservation)
+            + count_audio_parts(messages) * int(self.config.audio_token_reservation)
+            + count_video_parts(messages) * int(self.config.video_token_reservation)
+        )
+
+    def _count_prompt_with_media(self, prompt: str, messages: list) -> int:
+        return self.count_tokens(
+            prompt, add_bos=True, special=True
+        ) + self._media_token_reservation(messages)
 
     # ------------------------------------------------------------------
     # Chat preparation
@@ -714,6 +831,11 @@ class Engine:
         # context errors can be returned as an HTTP status rather than an SSE
         # error after the response headers have been sent.
         context = self._prepare_chat(req)
+        if has_native_multimodal_parts(req.messages):
+            async for chunk in self._generate_multimodal_chat(req, context):
+                yield chunk
+            return
+
         prompt_token_ids = self.tokenize(context.prompt, add_bos=True, special=True)
         prompt_token_count = len(prompt_token_ids)
 
@@ -827,7 +949,11 @@ class Engine:
                     final_finish = (
                         "length"
                         if parser.incomplete_tool_call_mode
-                        else ("tool_calls" if parser.saw_tool_call else (last_finish or "stop"))
+                        else (
+                            "tool_calls"
+                            if parser.saw_tool_call
+                            else (last_finish or "stop")
+                        )
                     )
                     yield GenerationChunk(
                         event=ParsedEvent(kind="content", text=""),
@@ -855,6 +981,179 @@ class Engine:
         ):
             yield chunk
 
+    async def _generate_multimodal_chat(
+        self, req: ChatRequest, context: _ChatGeneration
+    ) -> AsyncIterator[GenerationChunk]:
+        """Generate chats containing media through the active native chat handler."""
+        prompt_tokens = self._count_prompt_with_media(context.prompt, req.messages)
+        chat_messages = messages_for_native_chat(req.messages)
+        kwargs: dict[str, Any] = {
+            "messages": chat_messages,
+            "stream": True,
+            "max_tokens": context.max_output_tokens,
+            "temperature": context.sampling.get("temperature"),
+            "top_p": context.sampling.get("top_p"),
+            "top_k": context.sampling.get("top_k"),
+            "min_p": context.sampling.get("min_p"),
+            "repeat_penalty": context.sampling.get("repeat_penalty"),
+            "stop": list(context.stop),
+        }
+        if context.include_tools:
+            kwargs["tools"] = [tool.model_dump(exclude_none=True) for tool in req.tools]
+            choice = req.tool_choice
+            if isinstance(choice, NamedToolChoice):
+                kwargs["tool_choice"] = choice.model_dump(exclude_none=True)
+            elif choice is not None:
+                kwargs["tool_choice"] = choice
+        if req.response_format is not None:
+            kwargs["response_format"] = req.response_format
+        template_kwargs: dict[str, Any] = {}
+        if req.reasoning_effort == "none":
+            template_kwargs["enable_thinking"] = False
+        elif req.reasoning_effort == "on":
+            template_kwargs["enable_thinking"] = True
+
+        logger.debug(
+            "Multimodal chat generation: images=%d tools=%s prompt_estimate=%d",
+            count_image_parts(req.messages),
+            context.include_tools,
+            prompt_tokens,
+        )
+
+        def _run(cancel_event: threading.Event) -> Iterator[GenerationChunk]:
+            raw_for_count: list[str] = []
+            structured_tool_calls = 0
+            last_finish: str | None = None
+            protocol = self.model.protocol
+            tool_schemas = {
+                tool.function.name: (tool.function.parameters or {}).get(
+                    "properties", {}
+                )
+                for tool in req.tools
+            }
+            parser = AgenticStreamParser(
+                protocol=protocol,
+                tool_schemas=tool_schemas,
+                force_tool_call=context.force_tool_call,
+                initial_mode=context.initial_mode,
+            )
+            try:
+                with self._model_access_lock:
+                    stream = create_chat_completion_compatible(
+                        self.model.instance, kwargs, template_kwargs
+                    )
+                    for output in stream:
+                        if cancel_event.is_set():
+                            return
+                        choices = output.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        delta = choice.get("delta") or {}
+                        finish = choice.get("finish_reason")
+                        if finish:
+                            last_finish = str(finish)
+
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            raw_for_count.append(content)
+                            for event in parser.feed(content):
+                                if isinstance(event, ToolCallFragment):
+                                    yield GenerationChunk(tool_call=event)
+                                else:
+                                    yield GenerationChunk(event=event)
+
+                        reasoning = delta.get("reasoning_content") or delta.get(
+                            "reasoning"
+                        )
+                        if isinstance(reasoning, str) and reasoning:
+                            raw_for_count.append(reasoning)
+                            yield GenerationChunk(
+                                event=ParsedEvent(kind="reasoning", text=reasoning)
+                            )
+
+                        audio_payload = delta.get("audio")
+                        if isinstance(audio_payload, dict):
+                            yield GenerationChunk(audio=audio_payload)
+                        audio_transcript = delta.get("audio_transcript") or delta.get(
+                            "transcript"
+                        )
+                        if isinstance(audio_transcript, str) and audio_transcript:
+                            yield GenerationChunk(audio_transcript=audio_transcript)
+
+                        for tool_call in delta.get("tool_calls") or []:
+                            function = tool_call.get("function") or {}
+                            arguments = function.get("arguments") or ""
+                            if not isinstance(arguments, str):
+                                arguments = json.dumps(arguments, ensure_ascii=False)
+                            fragment = ToolCallFragment(
+                                index=int(tool_call.get("index", 0)),
+                                id=tool_call.get("id"),
+                                name=function.get("name"),
+                                arguments_fragment=arguments,
+                            )
+                            structured_tool_calls += 1
+                            raw_for_count.append(arguments)
+                            yield GenerationChunk(tool_call=fragment)
+
+                    for event in parser.finalize():
+                        if isinstance(event, ToolCallFragment):
+                            yield GenerationChunk(tool_call=event)
+                        else:
+                            yield GenerationChunk(event=event)
+
+                completion_text = "".join(raw_for_count)
+                completion_tokens = (
+                    len(
+                        self.model.instance.tokenize(
+                            completion_text.encode("utf-8"), add_bos=False, special=True
+                        )
+                    )
+                    if completion_text
+                    else 0
+                )
+                usage = {
+                    "prompt_tokens": int(prompt_tokens),
+                    "completion_tokens": int(completion_tokens),
+                    "total_tokens": int(prompt_tokens + completion_tokens),
+                }
+                saw_tools = parser.saw_tool_call or structured_tool_calls > 0
+                incomplete = parser.incomplete_tool_call_mode is not None
+                final_reason = (
+                    "length"
+                    if incomplete
+                    else "tool_calls"
+                    if saw_tools and last_finish != "length"
+                    else (last_finish or "stop")
+                )
+                warning = (
+                    f"tool_call_incomplete: parser stopped in {parser.incomplete_tool_call_mode!r}"
+                    if incomplete
+                    else None
+                )
+                yield GenerationChunk(
+                    event=ParsedEvent(kind="content", text=""),
+                    finish_reason=final_reason,
+                    warning=warning,
+                    usage=usage,
+                )
+            except Exception:
+                logger.exception("Native multimodal chat generation failed")
+                raise
+            finally:
+                try:
+                    with self._model_access_lock:
+                        self.model.clear_kv_cache()
+                except Exception:
+                    logger.exception(
+                        "Failed to clear KV cache after multimodal request"
+                    )
+
+        async for chunk in self._queue.submit(
+            _run, timeout_s=self.config.generation_timeout_s
+        ):
+            yield chunk
+
     # ------------------------------------------------------------------
     # Text completion
     # ------------------------------------------------------------------
@@ -875,7 +1174,9 @@ class Engine:
                 with self._model_access_lock:
                     for output in self.model.instance(
                         prompt_token_ids,
-                        stop=list(dict.fromkeys([*self.config.stop_sequences, *req.stop])),
+                        stop=list(
+                            dict.fromkeys([*self.config.stop_sequences, *req.stop])
+                        ),
                         **sampling,
                     ):
                         if cancel_event.is_set():
@@ -905,13 +1206,17 @@ class Engine:
                         "completion_tokens": int(completion_tokens),
                         "total_tokens": int(prompt_token_count + completion_tokens),
                     }
-                    yield GenerationChunk(finish_reason=last_finish or "stop", usage=usage)
+                    yield GenerationChunk(
+                        finish_reason=last_finish or "stop", usage=usage
+                    )
             finally:
                 try:
                     with self._model_access_lock:
                         self.model.clear_kv_cache()
                 except Exception:
-                    logger.exception("Failed to clear KV cache after completion request")
+                    logger.exception(
+                        "Failed to clear KV cache after completion request"
+                    )
 
         async for chunk in self._queue.submit(
             _run,
@@ -930,41 +1235,75 @@ class Engine:
         input_type: str = "raw",
         instruction: str | None = None,
     ) -> list[list[float]]:
+        """Create one embedding per input, chunking long documents safely.
+
+        Qwen3 embedding models use last-token pooling. Long documents are
+        therefore embedded in independently bounded chunks and combined using
+        a token-weighted mean. Queries and raw inputs remain strict so an
+        accidentally oversized request is not silently reinterpreted.
+        """
         if not inputs:
             return []
         model = await self._ensure_embedding_model()
+        special = self.config.embedding_format == "qwen3"
+        max_input_tokens = min(self.config.embedding_n_ctx, int(model.n_batch))
+        if max_input_tokens < 2:
+            raise RuntimeError("Embedding model n_batch must be at least 2 tokens")
+
         formatted_inputs = [
-            self._format_embedding_input(text, input_type=input_type, instruction=instruction)
+            self._format_embedding_input(
+                text, input_type=input_type, instruction=instruction
+            )
             for text in inputs
         ]
-
-        # Fail explicitly instead of letting llama.cpp silently truncate an
-        # embedding input. Its context size is independently configured.
+        per_input_chunks: list[list[tuple[str, int]]] = []
         for index, text in enumerate(formatted_inputs):
-            token_count = len(
-                model.tokenize(
-                    text.encode("utf-8"),
-                    add_bos=True,
-                    special=self.config.embedding_format == "qwen3",
-                )
+            chunks = self._split_embedding_text(
+                model, text, max_tokens=max_input_tokens, special=special
             )
-            max_input_tokens = min(self.config.embedding_n_ctx, model.n_batch)
-            if token_count > max_input_tokens:
+            if len(chunks) > 1 and input_type != "document":
+                token_count = self._embedding_token_count(model, text, special=special)
                 raise ValueError(
                     f"Embedding input {index} has {token_count} tokens, exceeding "
                     f"the safe embedding input limit of {max_input_tokens} tokens "
                     f"(n_ctx={self.config.embedding_n_ctx}, n_batch={model.n_batch}). "
-                    "Split the input into smaller chunks before embedding."
+                    "Use input_type='document' to enable automatic chunking."
                 )
+            per_input_chunks.append(chunks)
 
         def _run(cancel_event: threading.Event) -> Iterator[list[list[float]]]:
             if cancel_event.is_set():
                 return
             try:
-                result = model.create_embedding(formatted_inputs)
                 vectors: list[list[float]] = []
-                for item in result["data"]:
-                    vector = [float(value) for value in item["embedding"]]
+                for input_index, chunks in enumerate(per_input_chunks):
+                    if cancel_event.is_set():
+                        return
+                    weighted: list[float] | None = None
+                    total_weight = 0
+                    for chunk_text, token_weight in chunks:
+                        if cancel_event.is_set():
+                            return
+                        result = model.create_embedding(chunk_text)
+                        data = result.get("data") or []
+                        if not data:
+                            raise RuntimeError(
+                                f"Embedding model returned no vector for input {input_index}"
+                            )
+                        chunk_vector = [float(value) for value in data[0]["embedding"]]
+                        if weighted is None:
+                            weighted = [0.0] * len(chunk_vector)
+                        if len(chunk_vector) != len(weighted):
+                            raise RuntimeError(
+                                "Embedding model returned inconsistent vector dimensions"
+                            )
+                        weight = max(1, int(token_weight))
+                        for dim, value in enumerate(chunk_vector):
+                            weighted[dim] += value * weight
+                        total_weight += weight
+                    vector = [
+                        value / max(1, total_weight) for value in (weighted or [])
+                    ]
                     if self.config.embedding_normalize:
                         norm = math.sqrt(sum(value * value for value in vector))
                         if norm > 0.0:
@@ -994,6 +1333,84 @@ class Engine:
             return vectors
         return []
 
+    @staticmethod
+    def _embedding_token_count(model: Llama, text: str, *, special: bool) -> int:
+        return len(model.tokenize(text.encode("utf-8"), add_bos=True, special=special))
+
+    @classmethod
+    def _split_embedding_text(
+        cls,
+        model: Llama,
+        text: str,
+        *,
+        max_tokens: int,
+        special: bool,
+    ) -> list[tuple[str, int]]:
+        """Split text at whitespace boundaries without splitting UTF-8 tokens."""
+        token_count = cls._embedding_token_count(model, text, special=special)
+        if token_count <= max_tokens:
+            return [(text, max(1, token_count))]
+
+        import re
+
+        pieces = re.split(r"(\s+)", text)
+        chunks: list[tuple[str, int]] = []
+        current = ""
+        current_tokens = 1  # llama.cpp adds BOS when the input is evaluated.
+
+        def count(value: str) -> int:
+            return cls._embedding_token_count(model, value, special=special)
+
+        def append_piece(piece: str) -> None:
+            nonlocal current, current_tokens
+            candidate = current + piece
+            candidate_tokens = count(candidate)
+            if candidate_tokens <= max_tokens:
+                current = candidate
+                current_tokens = candidate_tokens
+                return
+            if current:
+                chunks.append((current, max(1, current_tokens)))
+                current = ""
+                current_tokens = 1
+            # A single long unbroken token (e.g. minified code or a URL) can
+            # itself exceed the batch limit. Split it on Unicode code-point
+            # boundaries, using a binary search for the largest fitting slice.
+            remainder = piece
+            while remainder:
+                low, high, best = 1, len(remainder), 0
+                while low <= high:
+                    middle = (low + high) // 2
+                    if count(remainder[:middle]) <= max_tokens:
+                        best = middle
+                        low = middle + 1
+                    else:
+                        high = middle - 1
+                if best == 0:
+                    raise ValueError(
+                        "A single character exceeds the embedding token limit"
+                    )
+                fragment = remainder[:best]
+                fragment_tokens = count(fragment)
+                if best == len(remainder):
+                    current = fragment
+                    current_tokens = fragment_tokens
+                    remainder = ""
+                else:
+                    chunks.append((fragment, max(1, fragment_tokens)))
+                    remainder = remainder[best:]
+
+        for piece in pieces:
+            if piece:
+                append_piece(piece)
+        if current:
+            chunks.append((current, max(1, current_tokens)))
+        if not chunks:
+            # Keep empty inputs deterministic; the backend may still produce
+            # a valid embedding from its BOS token.
+            chunks.append((text, max(1, token_count)))
+        return chunks
+
     def _format_embedding_input(
         self, text: str, *, input_type: str, instruction: str | None
     ) -> str:
@@ -1002,15 +1419,15 @@ class Engine:
 
         if self.config.embedding_format == "qwen3":
             if input_type == "query":
-                task = (instruction or "Represent this sentence for searching relevant passages").strip()
+                task = (
+                    instruction
+                    or "Represent this sentence for searching relevant passages"
+                ).strip()
                 text = f"Instruct: {task}\nQuery: {text}"
-            # Qwen3-Embedding GGUFs use the end-of-text token as the last token.
-            if not text.endswith("<|endoftext|>"):
-                text = f"{text}<|endoftext|>"
+            # Do not append the textual <|endoftext|> marker here. llama.cpp
+            # already appends the model's EOS token; adding it manually causes
+            # a duplicate-EOS warning and an unintended extra terminal token.
         elif input_type == "query" and instruction:
-            # Generic instruction-aware embedding models can opt into a simple
-            # text prefix by setting EMBEDDING_FORMAT=plain; raw/document inputs
-            # remain untouched.
             text = f"{instruction.strip()}\n{text}"
         return text
 
@@ -1029,7 +1446,7 @@ class Engine:
                         "allow loading a second copy of the chat model, set "
                         "ARC_RUNTIME_EMBEDDING_FALLBACK_TO_CHAT=true."
                     )
-                model_path = self.config.model_path
+                model_path = self.model.active_model_path
                 logger.warning(
                     "Explicit embedding fallback enabled: loading a second copy "
                     "of the chat model for embeddings (%s).",
@@ -1073,10 +1490,19 @@ class Engine:
             )
 
         gpu_setting = self.config.embedding_n_gpu_layers.strip().lower()
-        if gpu_setting == "auto":
-            # Resolve after the main model is loaded, using the *currently free*
-            # VRAM rather than the startup-time free memory estimate.
-            n_gpu_layers = _auto_gpu_layers(model_path)
+        automatic_gpu_layers = gpu_setting == "auto"
+        n_batch = min(self.config.embedding_n_batch, self.config.embedding_n_ctx)
+
+        if automatic_gpu_layers:
+            n_gpu_layers = _auto_embedding_gpu_layers(
+                model_path,
+                n_ctx=self.config.embedding_n_ctx,
+                n_batch=n_batch,
+                # Secondary models share VRAM with the already-loaded chat model.
+                # Use a conservative share; constructor retries remain the final
+                # authority because llama.cpp's actual buffers vary by backend.
+                memory_budget_fraction=0.30,
+            )
         else:
             try:
                 n_gpu_layers = int(gpu_setting)
@@ -1085,8 +1511,10 @@ class Engine:
                     "ARC_RUNTIME_EMBEDDING_N_GPU_LAYERS must be 'auto' or an integer"
                 ) from exc
 
-        def construct(pooling: int) -> Llama:
-            llama_class = _EmbeddingLlama if self.config.embedding_format == "qwen3" else Llama
+        def construct(pooling: int, gpu_layers: int) -> Llama:
+            llama_class = (
+                _EmbeddingLlama if self.config.embedding_format == "qwen3" else Llama
+            )
             extra: dict[str, Any] = (
                 {"parse_special_tokens": True}
                 if self.config.embedding_format == "qwen3"
@@ -1096,27 +1524,99 @@ class Engine:
                 model_path=str(model_path),
                 n_ctx=self.config.embedding_n_ctx,
                 n_threads=self.config.n_threads,
-                n_batch=min(self.config.embedding_n_batch, self.config.embedding_n_ctx),
-                n_gpu_layers=n_gpu_layers,
+                n_batch=n_batch,
+                n_gpu_layers=gpu_layers,
                 embedding=True,
                 pooling_type=pooling,
                 verbose=self.config.verbose,
                 **extra,
             )
 
-        try:
-            return construct(pooling_type)
-        except (ValueError, TypeError) as exc:
-            if self.config.embedding_format == "qwen3" and pooling_type == LLAMA_POOLING_TYPE_LAST:
-                raise RuntimeError(
-                    "The installed llama-cpp-python build could not initialize LAST pooling, "
-                    "which Qwen3-Embedding requires. Update/rebuild llama-cpp-python with "
-                    "a recent llama.cpp backend rather than silently using incorrect pooling."
-                ) from exc
-            if pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED:
-                raise
-            logger.warning(
-                "Embedding model rejected pooling_type=%s; retrying with unspecified pooling.",
-                pooling_type,
+        def is_memory_allocation_error(exc: Exception) -> bool:
+            message = f"{type(exc).__name__}: {exc}".lower()
+            markers = (
+                "cuda",
+                "cublas",
+                "out of memory",
+                "not enough memory",
+                "insufficient memory",
+                "allocat",
+                "buffer",
+                # llama-cpp-python raises exactly this for the failure in the
+                # reported logs: ValueError: Failed to create llama_context.
+                "llama_context",
+                "failed to create context",
             )
-            return construct(LLAMA_POOLING_TYPE_UNSPECIFIED)
+            return any(marker in message for marker in markers)
+
+        def gpu_layer_attempts(initial: int) -> list[int]:
+            if initial < 0:  # llama.cpp convention: offload all layers
+                return [initial]
+            # Step down in groups of four so a known-good value such as 12 is
+            # actually tested (halving 28 would jump from 14 straight to 7).
+            attempts: list[int] = []
+            value = initial
+            while value > 12:
+                attempts.append(value)
+                value -= 4
+            if value > 0:
+                attempts.append(value)
+            if 8 not in attempts and initial > 8:
+                attempts.append(8)
+            if 4 not in attempts and initial > 4:
+                attempts.append(4)
+            attempts.append(0)
+            # Preserve order while removing duplicates.
+            return list(dict.fromkeys(attempts))
+
+        attempts = (
+            gpu_layer_attempts(n_gpu_layers) if automatic_gpu_layers else [n_gpu_layers]
+        )
+        last_error: Exception | None = None
+
+        for index, gpu_layers in enumerate(attempts):
+            try:
+                logger.info(
+                    "Initializing embedding model: path=%s pooling=%s "
+                    "gpu_layers=%s attempt=%d/%d",
+                    model_path.name,
+                    pooling_type,
+                    gpu_layers,
+                    index + 1,
+                    len(attempts),
+                )
+                return construct(pooling_type, gpu_layers)
+            except Exception as exc:
+                last_error = exc
+                can_retry = (
+                    automatic_gpu_layers
+                    and gpu_layers != 0
+                    and index + 1 < len(attempts)
+                    and is_memory_allocation_error(exc)
+                )
+                if not can_retry:
+                    logger.exception(
+                        "Embedding model initialization failed: path=%s "
+                        "pooling=%s gpu_layers=%s",
+                        model_path,
+                        pooling_type,
+                        gpu_layers,
+                    )
+                    raise RuntimeError(
+                        "Embedding model initialization failed with "
+                        f"gpu_layers={gpu_layers}: {type(exc).__name__}: {exc}"
+                    ) from exc
+
+                next_layers = attempts[index + 1]
+                logger.warning(
+                    "Embedding model context/allocation failed at %d GPU layers; "
+                    "retrying with %d layers. Error: %s: %s",
+                    gpu_layers,
+                    next_layers,
+                    type(exc).__name__,
+                    exc,
+                )
+                gc.collect()
+
+        assert last_error is not None
+        raise RuntimeError("Embedding model initialization failed") from last_error

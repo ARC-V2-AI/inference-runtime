@@ -39,7 +39,9 @@ Render = Callable[[list[ChatMessage]], str]
 Count = Callable[[str], int]
 
 
-def _split_system_and_turns(messages: Sequence[ChatMessage]) -> tuple[list[ChatMessage], list[list[ChatMessage]]]:
+def _split_system_and_turns(
+    messages: Sequence[ChatMessage],
+) -> tuple[list[ChatMessage], list[list[ChatMessage]]]:
     """Keep system messages and split the rest at user-message boundaries.
 
     A turn includes the user message and all assistant/tool messages that follow

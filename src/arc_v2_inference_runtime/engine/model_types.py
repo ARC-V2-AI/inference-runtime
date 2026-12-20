@@ -1,5 +1,6 @@
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -26,8 +27,8 @@ class ModelInfo(BaseModel):
     name: str
     architecture: str
     context_length: int
-    raw_metadata: dict[str, str]
-    chat_template: str
+    raw_metadata: dict[str, Any]
+    chat_template: str | None = None
 
     bos_token_id: int | None = None
     bos_token: str | None = None
@@ -166,3 +167,7 @@ class ModelCapabilities(BaseModel):
     tool_calling: bool = False
     model_protocols: ModelProtocol
     context_length: int = Field(gt=0)
+    input_modalities: list[str] = Field(default_factory=lambda: ["text"])
+    output_modalities: list[str] = Field(default_factory=lambda: ["text"])
+    native_input_modalities: list[str] = Field(default_factory=lambda: ["text"])
+    fallback_input_modalities: list[str] = Field(default_factory=list)

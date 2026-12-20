@@ -120,7 +120,7 @@ class QwenXMLParserTests(unittest.TestCase):
             "<parameter=count>\n42\n</parameter>"
             "<parameter=enabled>\ntrue\n</parameter>"
             "<parameter=threshold>\n0.125\n</parameter>"
-            "<parameter=options>\n{\"mode\":\"fast\"}\n</parameter>"
+            '<parameter=options>\n{"mode":"fast"}\n</parameter>'
             "</function></tool_call>"
         )
         parser = AgenticStreamParser(
@@ -170,13 +170,10 @@ class QwenXMLParserTests(unittest.TestCase):
         self.assertEqual(parser.incomplete_tool_call_mode, "xml_param_value")
         self.assertFalse(
             any(
-                isinstance(event, ParsedEvent)
-                and "partial source" in event.text
+                isinstance(event, ParsedEvent) and "partial source" in event.text
                 for event in events
             )
         )
-
-
 
     def test_tagged_json_qwen_template_remains_supported(self):
         protocol = detect_model_protocols(
@@ -212,7 +209,9 @@ class QwenXMLParserTests(unittest.TestCase):
             parameter_close="</arg>",
         )
         tools = [
-            Tool(function=ToolFunction(name="write_file", parameters={"type": "object"}))
+            Tool(
+                function=ToolFunction(name="write_file", parameters={"type": "object"})
+            )
         ]
         grammar = build_tool_call_grammar(protocol, tools)
         self.assertIsNotNone(grammar)

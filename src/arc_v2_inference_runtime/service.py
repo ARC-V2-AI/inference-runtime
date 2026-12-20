@@ -14,7 +14,7 @@ class InferenceRuntime(Service):
     def __init__(self) -> None:
         super().__init__(
             name="ARC Inference Runtime Server",
-            version="0.3.1",
+            version="0.3.8",
             description="Inference server backend for ARC",
         )
 
@@ -36,6 +36,18 @@ class InferenceRuntime(Service):
         self.ctx.logger.info("Engine Ready")
 
         app.state.engine = self._engine
+        openai_routes = sorted(
+            getattr(route, "path", "")
+            for route in app.routes
+            if getattr(route, "path", "")
+            in {
+                "/v1/models",
+                "/v1/chat/completions",
+                "/v1/completions",
+                "/v1/embeddings",
+            }
+        )
+        self.ctx.logger.info("OpenAI-compatible routes registered: %s", openai_routes)
 
         self.ctx.logger.info(
             f"Model loaded: {self._engine.model_name} (n_gpu_layers={config.n_gpu_layers}, n_ctx={config.n_ctx})"

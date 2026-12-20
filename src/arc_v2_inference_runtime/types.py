@@ -1,6 +1,15 @@
-from typing import Any, Literal
+from __future__ import annotations
 
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Annotated, Any, Literal
+
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 
 class ToolFunction(BaseModel):
@@ -37,12 +46,109 @@ class ToolCallDelta(BaseModel):
     function: ToolCallFunctionDelta | None = None
 
 
+class TextContentPart(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    type: Literal["text"]
+    text: str
+
+
+class ImageURL(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    url: str
+    detail: Literal["auto", "low", "high"] | None = None
+
+
+class ImageURLContentPart(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    type: Literal["image_url"]
+    image_url: ImageURL | str
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_image_url(cls, value: Any) -> Any:
+        if isinstance(value, dict) and isinstance(value.get("image_url"), str):
+            value = {**value, "image_url": {"url": value["image_url"]}}
+        return value
+
+
+class InputAudio(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    data: str
+    format: str = "wav"
+    # ARC extension: tells language-specific STT which model to use.
+    language: str | None = None
+
+
+class InputAudioContentPart(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    type: Literal["input_audio"]
+    input_audio: InputAudio
+
+
+class AudioURL(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    url: str
+    format: str | None = None
+    # ARC extension: tells language-specific STT which model to use.
+    language: str | None = None
+
+
+class AudioURLContentPart(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    type: Literal["audio_url"]
+    audio_url: AudioURL | str
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_audio_url(cls, value: Any) -> Any:
+        if isinstance(value, dict) and isinstance(value.get("audio_url"), str):
+            value = {**value, "audio_url": {"url": value["audio_url"]}}
+        return value
+
+
+class VideoURL(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    url: str
+    fps: float = Field(default=1.0, gt=0.0, le=2.0)
+    max_frames: int = Field(default=8, ge=1, le=32)
+    # ARC extension used for speech tracks extracted from videos.
+    language: str | None = None
+
+
+class VideoURLContentPart(BaseModel):
+    """ARC extension: a video URL/data URL sampled into timestamped frames."""
+
+    model_config = ConfigDict(extra="allow")
+    type: Literal["video_url"]
+    video_url: VideoURL | str
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_video_url(cls, value: Any) -> Any:
+        if isinstance(value, dict) and isinstance(value.get("video_url"), str):
+            value = {**value, "video_url": {"url": value["video_url"]}}
+        return value
+
+
+ContentPart = Annotated[
+    TextContentPart
+    | ImageURLContentPart
+    | InputAudioContentPart
+    | AudioURLContentPart
+    | VideoURLContentPart,
+    Field(discriminator="type"),
+]
+
+
 class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="allow")
     role: Literal["system", "user", "assistant", "tool"]
-    content: str | None = None
+    content: str | list[ContentPart] | None = None
     name: str | None = None
     tool_call_id: str | None = None
     reasoning_content: str | None = None
+    audio: dict[str, Any] | None = None
+    audio_transcript: str | None = None
     tool_calls: list[ToolCall] | None = None
 
 
@@ -59,10 +165,20 @@ class NamedToolChoice(BaseModel):
 
 
 class GenerationRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
-    stream: bool = True
-    max_output_tokens: int | None = Field(default=None, ge=1)
+    # `max_tokens` and `max_completion_tokens` are accepted for OpenAI SDK
+    # compatibility; the runtime keeps one internal field name.
+    max_output_tokens: int | None = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices(
+            "max_output_tokens", "max_tokens", "max_completion_tokens"
+        ),
+    )
+    model: str | None = None
+    # OpenAI-compatible default is non-streaming; clients opt into SSE explicitly.
+    stream: bool = False
     temperature: float | None = Field(default=None, ge=0.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
     top_k: int | None = Field(default=None, ge=1)
@@ -73,15 +189,26 @@ class GenerationRequest(BaseModel):
     context_limit: int | None = Field(default=None, ge=256)
     context_overflow: Literal["reject", "truncate"] = "truncate"
 
+    @field_validator("stop", mode="before")
+    @classmethod
+    def normalize_stop_sequences(cls, value: Any) -> Any:
+        # OpenAI accepts either one stop string or a list of stop strings.
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        return value
+
 
 class ChatRequest(GenerationRequest):
     messages: list[ChatMessage] = Field(min_length=1)
     tools: list[Tool] = Field(default_factory=list)
-    # Optional per-request override for calls that need to transport large
-    # string arguments (for example, generated source files).
+    # Tool calls may transport complete source files; this budget is distinct
+    # from ordinary prose output.
     max_tool_call_tokens: int | None = Field(default=None, ge=1)
     tool_choice: Literal["auto", "none", "required"] | NamedToolChoice | None = None
-    reasoning_effort: ReasoningEffort = "auto"
+    # Keep generic OpenAI clients on ordinary answer text unless reasoning is requested.
+    reasoning_effort: ReasoningEffort = "none"
 
 
 class CompletionRequest(GenerationRequest):
@@ -90,9 +217,6 @@ class CompletionRequest(GenerationRequest):
 
 class EmbeddingRequest(BaseModel):
     input: str | list[str]
-    # Qwen3 query embeddings benefit from an instruction prefix; document
-    # embeddings are embedded without that query prefix. "raw" preserves the
-    # original OpenAI-compatible behavior for existing clients.
     input_type: Literal["raw", "query", "document"] = "raw"
     instruction: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -103,6 +227,37 @@ class TokenizeRequest(BaseModel):
     include_tokens: bool = False
     add_bos: bool = False
     special: bool = True
+
+
+class ContentProcessRequest(BaseModel):
+    """Deterministic runtime-side content preparation.
+
+    Semantic document compression and AST-aware code processing remain
+    client-side responsibilities; this endpoint provides safe, repeatable
+    normalization, deduplication and extractive filtering primitives.
+    """
+
+    content: str
+    content_type: Literal["text", "markdown", "json", "code"] = "text"
+    profile: Literal["general", "agent", "code", "structured"] = "general"
+    compression_level: int = Field(default=0, ge=0, le=5)
+    query: str | None = None
+
+
+class ContentProcessResponse(BaseModel):
+    content: str
+    content_type: str
+    profile: str
+    compression_level: int
+    original_characters: int
+    processed_characters: int
+    reduction_ratio: float
+    repetitions: list[dict[str, Any]] = Field(default_factory=list)
+    source_sha256: str
+    source_required_for_recovery: bool = False
+    retained_blocks: int = 0
+    original_blocks: int = 0
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ChatCompletionChoice(BaseModel):
@@ -125,6 +280,8 @@ class ChatCompletionChunkDelta(BaseModel):
     role: Literal["assistant"] | None = None
     content: str | None = None
     reasoning_content: str | None = None
+    audio: dict[str, Any] | None = None
+    audio_transcript: str | None = None
     tool_calls: list[ToolCallDelta] | None = None
 
 
@@ -164,3 +321,13 @@ class ModelInfo(BaseModel):
     supports_tools: bool = False
     supports_reasoning: bool = False
     reasoning_modes: list[str] = Field(default_factory=lambda: ["auto", "none", "on"])
+    modalities: dict[str, list[str]] = Field(
+        default_factory=lambda: {"input": ["text"], "output": ["text"]}
+    )
+    native_modalities: dict[str, list[str]] = Field(
+        default_factory=lambda: {"input": ["text"], "output": ["text"]}
+    )
+    fallback_modalities: dict[str, list[str]] = Field(
+        default_factory=lambda: {"input": [], "output": []}
+    )
+    fallback_model: str | None = None

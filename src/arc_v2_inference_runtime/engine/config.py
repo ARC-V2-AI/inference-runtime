@@ -9,24 +9,43 @@ from pathlib import Path
 import gguf
 
 from arc_v2_inference_runtime.constants import (
-    ARC_RUNTIME_DEBUG,
+    ARC_RUNTIME_ALLOW_REMOTE_MEDIA,
+    ARC_RUNTIME_AUDIO_AUTO_DOWNLOAD,
+    ARC_RUNTIME_AUDIO_LANGUAGE,
+    ARC_RUNTIME_AUDIO_LANGUAGES,
+    ARC_RUNTIME_AUDIO_MODEL_ARCH,
+    ARC_RUNTIME_AUDIO_MODEL_CACHE_PATH,
+    ARC_RUNTIME_AUDIO_TOKEN_RESERVATION,
     ARC_RUNTIME_CONTEXT_SAFETY_MARGIN,
+    ARC_RUNTIME_DEBUG,
     ARC_RUNTIME_EMBEDDING_FALLBACK_TO_CHAT,
     ARC_RUNTIME_EMBEDDING_FORMAT,
-    ARC_RUNTIME_EMBEDDING_N_CTX,
+    ARC_RUNTIME_EMBEDDING_MODEL_PATH,
     ARC_RUNTIME_EMBEDDING_N_BATCH,
+    ARC_RUNTIME_EMBEDDING_N_CTX,
     ARC_RUNTIME_EMBEDDING_N_GPU_LAYERS,
     ARC_RUNTIME_EMBEDDING_NORMALIZE,
-    ARC_RUNTIME_EMBEDDING_MODEL_PATH,
     ARC_RUNTIME_EMBEDDING_POOLING,
+    ARC_RUNTIME_FALLBACK_MMPROJ_PATH,
+    ARC_RUNTIME_FALLBACK_MODEL_PATH,
+    ARC_RUNTIME_FFMPEG_PATH,
     ARC_RUNTIME_FLASH_ATTN,
     ARC_RUNTIME_GEN_TIMEOUT_S,
     ARC_RUNTIME_GRAMMAR_CONSTRAINED_TOOLS,
+    ARC_RUNTIME_IMAGE_TOKEN_RESERVATION,
     ARC_RUNTIME_KV_CACHE_TYPE_K,
     ARC_RUNTIME_KV_CACHE_TYPE_V,
-    ARC_RUNTIME_MODEL_PATH,
+    ARC_RUNTIME_MAX_AUDIO_BYTES,
+    ARC_RUNTIME_MAX_IMAGE_BYTES,
     ARC_RUNTIME_MAX_OUTPUT_TOKENS,
     ARC_RUNTIME_MAX_TOOL_CALL_TOKENS,
+    ARC_RUNTIME_MAX_VIDEO_BYTES,
+    ARC_RUNTIME_MMPROJ_PATH,
+    ARC_RUNTIME_MMPROJ_USE_GPU,
+    ARC_RUNTIME_MODEL_PATH,
+    ARC_RUNTIME_MOONSHINE_MODEL_ARCH,
+    ARC_RUNTIME_MOONSHINE_MODEL_PATH,
+    ARC_RUNTIME_MULTIMODAL_MODE,
     ARC_RUNTIME_N_BATCH,
     ARC_RUNTIME_N_CTX,
     ARC_RUNTIME_N_GPU_LAYERS,
@@ -43,6 +62,9 @@ from arc_v2_inference_runtime.constants import (
     ARC_RUNTIME_STOP_SEQUENCES,
     ARC_RUNTIME_TOOL_PROTOCOL,
     ARC_RUNTIME_VERBOSE,
+    ARC_RUNTIME_VIDEO_FPS,
+    ARC_RUNTIME_VIDEO_MAX_FRAMES,
+    ARC_RUNTIME_VIDEO_TOKEN_RESERVATION,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,6 +102,12 @@ def _gguf_layer_estimate(model_path: Path) -> tuple[int | None, float | None]:
 
 
 def _auto_gpu_layers(model_path: Path) -> int:
+    """Estimate primary-model GPU layers from currently free VRAM.
+
+    This is retained for the primary chat model. Secondary models should use
+    ``_auto_embedding_gpu_layers`` because they are loaded after the primary
+    model and need to budget their own KV cache and compute buffers.
+    """
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         return -1
     free_mb = _free_vram_mb()
@@ -92,9 +120,174 @@ def _auto_gpu_layers(model_path: Path) -> int:
     return max(0, min(int(usable_bytes // bytes_per_layer), n_layers))
 
 
+def _gguf_int(reader: gguf.GGUFReader, key: str) -> int | None:
+    """Read a scalar integer metadata field from a GGUF file."""
+    field = reader.fields.get(key)
+    if field is None:
+        return None
+    try:
+        value = field.parts[field.data[0]][0]
+        if hasattr(value, "item"):
+            value = value.item()
+        return int(value)
+    except (IndexError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _embedding_memory_profile(
+    model_path: Path,
+    *,
+    n_ctx: int,
+    n_batch: int,
+) -> tuple[int, float, float, float, float] | None:
+    """Return layer count and per-layer weight/KV/compute plus fixed bytes.
+
+    KV cache uses F16 (2 bytes/value), which is llama.cpp's default for this
+    independent embedding context. The compute-buffer coefficient is a
+    conservative heuristic calibrated against llama.cpp's reported buffer
+    sizes; it scales with both batch size and hidden width.
+    """
+    n_layers, bytes_per_layer = _gguf_layer_estimate(model_path)
+    if not n_layers or not bytes_per_layer:
+        return None
+
+    try:
+        reader = gguf.GGUFReader(model_path)
+        block_key = next(key for key in reader.fields if key.endswith(".block_count"))
+        architecture = block_key.rsplit(".", 1)[0]
+        kv_heads = _gguf_int(reader, f"{architecture}.attention.head_count_kv")
+        key_length = _gguf_int(reader, f"{architecture}.attention.key_length")
+        value_length = _gguf_int(reader, f"{architecture}.attention.value_length")
+        embedding_length = _gguf_int(reader, f"{architecture}.embedding_length")
+        attention_heads = _gguf_int(reader, f"{architecture}.attention.head_count")
+
+        if not embedding_length:
+            embedding_length = 1024
+
+        if not key_length or not value_length:
+            # Some GGUF architectures omit explicit head dimensions. Derive
+            # a fallback from hidden width and attention-head count.
+            head_dim = (
+                max(1, embedding_length // attention_heads) if attention_heads else 128
+            )
+            key_length = key_length or head_dim
+            value_length = value_length or head_dim
+
+        if not kv_heads:
+            kv_heads = attention_heads or 8
+
+        kv_bytes_per_layer = (
+            max(1, n_ctx) * kv_heads * (key_length + value_length) * 2  # F16 KV cache
+        )
+    except Exception:
+        # Conservative fallback for models whose GGUF metadata is incomplete.
+        # This deliberately overestimates KV usage rather than overcommitting VRAM.
+        context_scale = max(1.0, n_ctx / 8192.0)
+        kv_bytes_per_layer = max(64 * 1024**2, bytes_per_layer * 2.5) * context_scale
+        embedding_length = 1024
+
+    # llama.cpp's measured CUDA compute buffer for Qwen3-Embedding-0.6B is
+    # about 11.5 MiB/layer at n_batch=2048 and hidden width=1024. Use 6 bytes
+    # per batch-token-hidden element as a conservative planning coefficient.
+    compute_bytes_per_layer = max(1, n_batch) * embedding_length * 6
+
+    file_size = model_path.stat().st_size
+    # Reserve non-repeating tensors (token embeddings/output/projection) and a
+    # small fixed graph/runtime overhead in addition to the per-layer costs.
+    fixed_bytes = max(64 * 1024**2, file_size * 0.10) + 64 * 1024**2
+
+    return (
+        n_layers,
+        float(bytes_per_layer),
+        float(kv_bytes_per_layer),
+        float(compute_bytes_per_layer),
+        float(fixed_bytes),
+    )
+
+
+def _auto_embedding_gpu_layers(
+    model_path: Path,
+    *,
+    n_ctx: int = 8192,
+    n_batch: int = 2048,
+    memory_budget_fraction: float = 0.30,
+) -> int:
+    """Estimate safe GPU layers for a secondary embedding model.
+
+    Unlike the primary-model estimator, this accounts for model weights, the
+    per-GPU-layer KV cache, batch-dependent compute buffers, non-layer tensors,
+    and safety headroom. It is called immediately before the embedding model is
+    loaded, so free VRAM already reflects the primary model and mmproj.
+    """
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        return -1
+
+    free_mb = _free_vram_mb()
+    if free_mb is None or free_mb <= 0:
+        logger.warning("Cannot determine free VRAM; placing embedding model on CPU")
+        return 0
+
+    profile = _embedding_memory_profile(
+        model_path,
+        n_ctx=n_ctx,
+        n_batch=n_batch,
+    )
+    if profile is None:
+        logger.warning(
+            "Cannot read GGUF memory metadata for %s; placing embedding model on CPU",
+            model_path,
+        )
+        return 0
+
+    n_layers, weight_per_layer, kv_per_layer, compute_per_layer, fixed_bytes = profile
+    budget_bytes = free_mb * 1024**2 * memory_budget_fraction
+    per_layer_bytes = weight_per_layer + kv_per_layer + compute_per_layer
+    available_for_layers = budget_bytes - fixed_bytes
+    if available_for_layers <= 0 or per_layer_bytes <= 0:
+        return 0
+
+    layers = min(n_layers, int(available_for_layers // per_layer_bytes))
+    logger.info(
+        "Embedding GPU estimate: free=%d MiB budget=%.0f MiB "
+        "weights/layer=%.1f MiB kv/layer=%.1f MiB compute/layer=%.1f MiB "
+        "fixed=%.1f MiB selected_layers=%d/%d",
+        free_mb,
+        budget_bytes / 1024**2,
+        weight_per_layer / 1024**2,
+        kv_per_layer / 1024**2,
+        compute_per_layer / 1024**2,
+        fixed_bytes / 1024**2,
+        layers,
+        n_layers,
+    )
+    return max(0, layers)
+
+
 @dataclass
 class EngineConfig:
     model_path: Path
+    fallback_model_path: Path | None = None
+    mmproj_path: Path | None = None
+    fallback_mmproj_path: Path | None = None
+    multimodal_mode: str = "auto"  # "auto" | "required" | "off"
+    mmproj_use_gpu: bool = True
+    image_token_reservation: int = 1024
+    audio_token_reservation: int = 2048
+    video_token_reservation: int = 4096
+    allow_remote_media: bool = False
+    max_image_bytes: int = 20 * 1024 * 1024
+    max_audio_bytes: int = 100 * 1024 * 1024
+    max_video_bytes: int = 500 * 1024 * 1024
+    ffmpeg_path: str = "ffmpeg"
+    video_fps: float = 1.0
+    video_max_frames: int = 8
+    moonshine_model_path: Path | None = None
+    moonshine_model_arch: str = "tiny-streaming"
+    audio_language: str = "en"
+    audio_languages: tuple[str, ...] = ("en",)
+    audio_model_arch: str = "tiny-streaming"
+    audio_model_cache_path: Path = Path.home() / ".cache/arc/moonshine"
+    audio_auto_download: bool = True
     n_ctx: int = 4096
     n_threads: int | None = None
     # NOTE: prefer a power-of-2 batch size (256/512/1024) for prompt-processing
@@ -177,6 +370,149 @@ class EngineConfig:
         if not model_path.is_file():
             raise RuntimeError(f"ARC_RUNTIME_MODEL_PATH does not exist: {model_path}")
 
+        def optional_path(raw: str, variable: str) -> Path | None:
+            if not raw.strip():
+                return None
+            candidate = Path(os.path.expandvars(os.path.expanduser(raw.strip())))
+            if not candidate.is_file() and not candidate.is_dir():
+                raise RuntimeError(f"{variable} does not exist: {candidate}")
+            return candidate
+
+        fallback_model_path = optional_path(
+            str(ARC_RUNTIME_FALLBACK_MODEL_PATH.value),
+            "ARC_RUNTIME_FALLBACK_MODEL_PATH",
+        )
+        mmproj_path = optional_path(
+            str(ARC_RUNTIME_MMPROJ_PATH.value), "ARC_RUNTIME_MMPROJ_PATH"
+        )
+        fallback_mmproj_path = optional_path(
+            str(ARC_RUNTIME_FALLBACK_MMPROJ_PATH.value),
+            "ARC_RUNTIME_FALLBACK_MMPROJ_PATH",
+        )
+        moonshine_model_path = optional_path(
+            str(ARC_RUNTIME_MOONSHINE_MODEL_PATH.value),
+            "ARC_RUNTIME_MOONSHINE_MODEL_PATH",
+        )
+        audio_language = (
+            str(ARC_RUNTIME_AUDIO_LANGUAGE.value).strip().lower().replace("_", "-")
+        )
+        audio_language = audio_language.split("-", 1)[0]
+        if not audio_language or audio_language == "auto":
+            raise RuntimeError(
+                "ARC_RUNTIME_AUDIO_LANGUAGE must be a specific language code such as 'en' or 'de'; "
+                "Moonshine uses language-specific models and does not auto-detect language."
+            )
+        raw_audio_languages = str(ARC_RUNTIME_AUDIO_LANGUAGES.value).strip()
+        audio_languages = tuple(
+            dict.fromkeys(
+                [
+                    item.strip().lower().replace("_", "-").split("-", 1)[0]
+                    for item in raw_audio_languages.split(",")
+                    if item.strip()
+                ]
+                + [audio_language]
+            )
+        )
+        supported_audio_languages = {
+            "en",
+            "de",
+            "es",
+            "ar",
+            "ja",
+            "zh",
+            "tl",
+            "vi",
+            "ko",
+            "uk",
+        }
+        invalid_audio_languages = [
+            item for item in audio_languages if item not in supported_audio_languages
+        ]
+        if invalid_audio_languages:
+            raise RuntimeError(
+                "Unsupported Moonshine STT language code(s): "
+                f"{', '.join(invalid_audio_languages)}. Supported codes: "
+                f"{', '.join(sorted(supported_audio_languages))}."
+            )
+        audio_model_arch = (
+            str(ARC_RUNTIME_AUDIO_MODEL_ARCH.value).strip().lower().replace("_", "-")
+        )
+        supported_audio_arches = {
+            "tiny",
+            "base",
+            "tiny-streaming",
+            "base-streaming",
+            "small-streaming",
+            "medium-streaming",
+        }
+        if audio_model_arch not in supported_audio_arches:
+            raise RuntimeError(
+                "ARC_RUNTIME_AUDIO_MODEL_ARCH must be tiny, base, tiny-streaming, "
+                "base-streaming, small-streaming, or medium-streaming."
+            )
+        moonshine_model_arch = (
+            str(ARC_RUNTIME_MOONSHINE_MODEL_ARCH.value)
+            .strip()
+            .lower()
+            .replace("_", "-")
+        )
+        if moonshine_model_arch not in supported_audio_arches:
+            raise RuntimeError(
+                "ARC_RUNTIME_MOONSHINE_MODEL_ARCH must be tiny, base, tiny-streaming, "
+                "base-streaming, small-streaming, or medium-streaming."
+            )
+        audio_model_cache_path = Path(
+            os.path.expandvars(
+                os.path.expanduser(
+                    str(ARC_RUNTIME_AUDIO_MODEL_CACHE_PATH.value).strip()
+                )
+            )
+        ).resolve()
+        if fallback_model_path is not None and not fallback_model_path.is_file():
+            raise RuntimeError(
+                "ARC_RUNTIME_FALLBACK_MODEL_PATH must point to a GGUF file"
+            )
+        if mmproj_path is not None and not mmproj_path.is_file():
+            raise RuntimeError("ARC_RUNTIME_MMPROJ_PATH must point to a projector file")
+        if fallback_mmproj_path is not None and not fallback_mmproj_path.is_file():
+            raise RuntimeError(
+                "ARC_RUNTIME_FALLBACK_MMPROJ_PATH must point to a projector file"
+            )
+        if moonshine_model_path is not None and not moonshine_model_path.is_dir():
+            raise RuntimeError(
+                "ARC_RUNTIME_MOONSHINE_MODEL_PATH must point to a model directory"
+            )
+
+        multimodal_mode = str(ARC_RUNTIME_MULTIMODAL_MODE.value).strip().lower()
+        if multimodal_mode not in {"auto", "required", "off"}:
+            raise RuntimeError(
+                "ARC_RUNTIME_MULTIMODAL_MODE must be 'auto', 'required', or 'off'"
+            )
+        if (
+            min(
+                int(ARC_RUNTIME_IMAGE_TOKEN_RESERVATION.value),
+                int(ARC_RUNTIME_AUDIO_TOKEN_RESERVATION.value),
+                int(ARC_RUNTIME_VIDEO_TOKEN_RESERVATION.value),
+            )
+            < 1
+        ):
+            raise RuntimeError(
+                "All ARC_RUNTIME_*_TOKEN_RESERVATION settings must be positive"
+            )
+        if (
+            min(
+                int(ARC_RUNTIME_MAX_IMAGE_BYTES.value),
+                int(ARC_RUNTIME_MAX_AUDIO_BYTES.value),
+                int(ARC_RUNTIME_MAX_VIDEO_BYTES.value),
+            )
+            < 1
+        ):
+            raise RuntimeError("All ARC_RUNTIME_MAX_*_BYTES settings must be positive")
+        if not 0.1 <= float(ARC_RUNTIME_VIDEO_FPS.value) <= 2.0:
+            raise RuntimeError("ARC_RUNTIME_VIDEO_FPS must be between 0.1 and 2.0")
+        if not 1 <= int(ARC_RUNTIME_VIDEO_MAX_FRAMES.value) <= 32:
+            raise RuntimeError("ARC_RUNTIME_VIDEO_MAX_FRAMES must be between 1 and 32")
+
         gpu_env = ARC_RUNTIME_N_GPU_LAYERS.value
         gpu_layers = (
             _auto_gpu_layers(model_path)
@@ -185,7 +521,11 @@ class EngineConfig:
         )
 
         # NOTE: N_THREADS = 0 means let llama.cpp decide
-        threads = int(ARC_RUNTIME_N_THREADS.value) if ARC_RUNTIME_N_THREADS.value != 0 else None
+        threads = (
+            int(ARC_RUNTIME_N_THREADS.value)
+            if ARC_RUNTIME_N_THREADS.value != 0
+            else None
+        )
 
         # NOTE: STOP_SEQUENCE is a list of comma separated values like <|im_end|>,<|endoftext|>
         stops = [s for s in ARC_RUNTIME_STOP_SEQUENCES.value.split(",") if s.strip()]
@@ -193,7 +533,11 @@ class EngineConfig:
         embedding_model_path = (
             None
             if ARC_RUNTIME_EMBEDDING_MODEL_PATH.value == ""
-            else Path(os.path.expandvars(os.path.expanduser(ARC_RUNTIME_EMBEDDING_MODEL_PATH.value)))
+            else Path(
+                os.path.expandvars(
+                    os.path.expanduser(ARC_RUNTIME_EMBEDDING_MODEL_PATH.value)
+                )
+            )
         )
 
         if embedding_model_path is not None and not embedding_model_path.is_file():
@@ -223,7 +567,9 @@ class EngineConfig:
         if ARC_RUNTIME_EMBEDDING_N_BATCH.value < 1:
             raise RuntimeError("ARC_RUNTIME_EMBEDDING_N_BATCH must be positive")
         if ARC_RUNTIME_EMBEDDING_FORMAT.value.strip().lower() not in {"qwen3", "plain"}:
-            raise RuntimeError("ARC_RUNTIME_EMBEDDING_FORMAT must be 'qwen3' or 'plain'")
+            raise RuntimeError(
+                "ARC_RUNTIME_EMBEDDING_FORMAT must be 'qwen3' or 'plain'"
+            )
         if ARC_RUNTIME_EMBEDDING_POOLING.value.strip().lower() not in _POOLING_VALUES:
             raise RuntimeError(
                 "ARC_RUNTIME_EMBEDDING_POOLING must be one of: unspecified, mean, cls, last"
@@ -242,6 +588,28 @@ class EngineConfig:
         # serialized by Starlette's JSONResponse.
         return cls(
             model_path=Path(model_path),
+            fallback_model_path=fallback_model_path,
+            mmproj_path=mmproj_path,
+            fallback_mmproj_path=fallback_mmproj_path,
+            multimodal_mode=multimodal_mode,
+            mmproj_use_gpu=bool(ARC_RUNTIME_MMPROJ_USE_GPU.value),
+            image_token_reservation=int(ARC_RUNTIME_IMAGE_TOKEN_RESERVATION.value),
+            audio_token_reservation=int(ARC_RUNTIME_AUDIO_TOKEN_RESERVATION.value),
+            video_token_reservation=int(ARC_RUNTIME_VIDEO_TOKEN_RESERVATION.value),
+            allow_remote_media=bool(ARC_RUNTIME_ALLOW_REMOTE_MEDIA.value),
+            max_image_bytes=int(ARC_RUNTIME_MAX_IMAGE_BYTES.value),
+            max_audio_bytes=int(ARC_RUNTIME_MAX_AUDIO_BYTES.value),
+            max_video_bytes=int(ARC_RUNTIME_MAX_VIDEO_BYTES.value),
+            ffmpeg_path=str(ARC_RUNTIME_FFMPEG_PATH.value),
+            video_fps=float(ARC_RUNTIME_VIDEO_FPS.value),
+            video_max_frames=int(ARC_RUNTIME_VIDEO_MAX_FRAMES.value),
+            moonshine_model_path=moonshine_model_path,
+            moonshine_model_arch=moonshine_model_arch,
+            audio_language=audio_language,
+            audio_languages=audio_languages,
+            audio_model_arch=audio_model_arch,
+            audio_model_cache_path=audio_model_cache_path,
+            audio_auto_download=bool(ARC_RUNTIME_AUDIO_AUTO_DOWNLOAD.value),
             n_ctx=int(ARC_RUNTIME_N_CTX.value),
             n_threads=threads,
             n_batch=int(ARC_RUNTIME_N_BATCH.value),
@@ -257,14 +625,20 @@ class EngineConfig:
             embedding_model_path=embedding_model_path,
             embedding_n_ctx=int(ARC_RUNTIME_EMBEDDING_N_CTX.value),
             embedding_n_batch=int(ARC_RUNTIME_EMBEDDING_N_BATCH.value),
-            embedding_n_gpu_layers=str(ARC_RUNTIME_EMBEDDING_N_GPU_LAYERS.value).strip().lower(),
+            embedding_n_gpu_layers=str(ARC_RUNTIME_EMBEDDING_N_GPU_LAYERS.value)
+            .strip()
+            .lower(),
             embedding_format=str(ARC_RUNTIME_EMBEDDING_FORMAT.value).strip().lower(),
             embedding_normalize=bool(ARC_RUNTIME_EMBEDDING_NORMALIZE.value),
-            embedding_fallback_to_chat=bool(ARC_RUNTIME_EMBEDDING_FALLBACK_TO_CHAT.value),
+            embedding_fallback_to_chat=bool(
+                ARC_RUNTIME_EMBEDDING_FALLBACK_TO_CHAT.value
+            ),
             max_output_tokens=int(ARC_RUNTIME_MAX_OUTPUT_TOKENS.value),
             max_tool_call_tokens=int(ARC_RUNTIME_MAX_TOOL_CALL_TOKENS.value),
             context_safety_margin_tokens=int(ARC_RUNTIME_CONTEXT_SAFETY_MARGIN.value),
-            sampling_temperature_thinking=float(ARC_RUNTIME_SAMPLING_TEMPERATURE_THINKING.value),
+            sampling_temperature_thinking=float(
+                ARC_RUNTIME_SAMPLING_TEMPERATURE_THINKING.value
+            ),
             sampling_top_p_thinking=float(ARC_RUNTIME_SAMPLING_TOP_P_THINKING.value),
             sampling_top_k_thinking=int(ARC_RUNTIME_SAMPLING_TOP_K_THINKING.value),
             sampling_min_p_thinking=float(ARC_RUNTIME_SAMPLING_MIN_P_THINKING.value),
