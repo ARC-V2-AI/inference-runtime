@@ -14,6 +14,7 @@ It is designed to run as an ARC-managed service. Applications and other ARC serv
 - [Using the Inference Client](#using-the-inference-client)
 - [API Reference](#api-reference)
 - [Context and Token Management](#context-and-token-management)
+- [Retained Contexts and KV Snapshots](#retained-contexts-and-kv-snapshots)
 - [Streaming and Tool Calls](#streaming-and-tool-calls)
 - [Multimodal Inputs](#multimodal-inputs)
 - [Runtime Content Processing](#runtime-content-processing)
@@ -55,11 +56,11 @@ OpenAI-style chat and completion requests default to non-streaming responses and
 
 The runtime is designed around one active main model instance.
 
-- A single model remains loaded for the lifetime of the service.
-- Chat and completion requests are stateless. Clients submit the messages or prompt required for each request.
-- A serialized request queue prevents concurrent operations from interfering with the shared model context.
-- KV sequence contents are cleared after completed, cancelled, or failed inference requests. The allocated KV buffer remains loaded and is reused.
-- Conversation history, agent state, orchestration, and persistent memory belong to ARC or the consuming application.
+- A single main model remains loaded for the lifetime of the service.
+- Legacy OpenAI-compatible requests remain stateless unless the caller opts into an ARC retained context.
+- A serialized request queue protects the shared llama.cpp context; only one client sequence is resident in the main model context at a time.
+- An active retained context can be snapshotted to bounded host RAM before another client uses the sequence. Model weights stay loaded.
+- The Client owns the durable transcript, source archive, orchestration and persistent Memory. Runtime context messages are bounded, process-local prompt state only; they are not a conversation database.
 - Embedding models use a separate, independently configured model context and are loaded lazily.
 
 The runtime does not implement agent orchestration or long-term memory.
@@ -192,6 +193,11 @@ All inference endpoints are available under `/v1`.
 | POST   | `/tokenize`             | Token counts and optional token IDs                              |
 | POST   | `/context/inspect`      | Inspect the rendered prompt and context budget                   |
 | POST   | `/content/process`      | Normalize and process inline text or bounded document uploads   |
+| POST   | `/runtime/contexts`     | Create an opaque, client-owned inference context                 |
+| GET    | `/runtime/contexts/{context_id}` | Inspect retained-context and snapshot status           |
+| POST   | `/runtime/contexts/{context_id}/suspend` | Snapshot the active context and release its KV sequence |
+| POST   | `/runtime/contexts/{context_id}/resume` | Restore a compatible context snapshot or request reconstruction |
+| DELETE | `/runtime/contexts/{context_id}` | Release one client context and its snapshot                    |
 | GET    | `/runtime/content/processors` | Available document processors and enforced input limits      |
 | GET    | `/runtime/events`        | Separate request-correlated ARC lifecycle event stream          |
 | GET    | `/runtime/events/status` | Event history, subscriber and dropped-event diagnostics          |
@@ -269,6 +275,56 @@ The runtime reserves space for generation and a configurable safety margin befor
 Tool-enabled requests have an independent generation budget configured through `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS`.
 
 Use `/v1/context/inspect` to inspect the rendered prompt, token count, available context, and whether a request fits before generating a response.
+
+## Retained Contexts and KV Snapshots
+
+Retained contexts are an ARC extension for applications that want to continue a conversation without retransmitting its complete message history on every request. Existing OpenAI-compatible callers remain stateless when they omit `X-ARC-Context-ID`.
+
+A context is created with an opaque ID and scoped to the caller's `X-ARC-Client-ID`. The ID is not a credential: the Runtime checks both headers and returns the same not-found response for an unknown ID or an ID owned by a different client.
+
+Create a context and seed its trusted system instructions once:
+
+    curl -X POST http://127.0.0.1:7842/v1/runtime/contexts \
+      -H 'Content-Type: application/json' \
+      -H 'X-ARC-Client-ID: desktop-1' \
+      -d '{"messages":[{"role":"system","content":"You are ARC, a concise local assistant."}]}'
+
+Use the returned `ctx-...` ID. Send only the new user message:
+
+    curl -X POST http://127.0.0.1:7842/v1/chat/completions \
+      -H 'Content-Type: application/json' \
+      -H 'X-ARC-Client-ID: desktop-1' \
+      -H 'X-ARC-Context-ID: ctx-RETURNED_ID' \
+      -d '{"messages":[{"role":"user","content":"Explain KV caching."}],"max_tokens":512}'
+
+When `X-ARC-Context-ID` is present, `messages` means **new messages since the previous successful turn**, not the full transcript. The Runtime prepends its bounded context messages, renders the complete prompt with the model's actual chat template, and relies on llama.cpp's token-prefix matching to reuse an unchanged prompt/KV prefix. The assistant response is added to the retained context by the Runtime. Do not send that assistant response again on the next request.
+
+For tool cycles, the assistant tool-call message has already been retained by the Runtime. After executing a returned tool call on the Client, send only the new `role="tool"` result message(s). The Client must still append the assistant tool-call message and tool output to its own durable transcript in order.
+
+The Runtime serializes context operations. Switching from context A to context B saves A's complete llama.cpp state to host RAM, clears the active KV sequence, and then restores B if a compatible snapshot exists. Only one sequence is active in the primary model context; this deliberately avoids allocating multiple full KV sequences on an approximately 8 GB VRAM machine. Model weights are not unloaded during a context switch.
+
+### Lifecycle endpoints
+
+- `POST /v1/runtime/contexts`: create a context. Requires `X-ARC-Client-ID`; optional initial `messages` can seed system instructions and a bounded starting prompt.
+- `GET /v1/runtime/contexts/{context_id}`: inspect status, message count, prompt token count and snapshot storage.
+- `POST /v1/runtime/contexts/{context_id}/suspend`: save the active context to host RAM and release its live sequence.
+- `POST /v1/runtime/contexts/{context_id}/resume`: restore a compatible snapshot; otherwise report that the next chat request must rebuild from the retained prompt messages.
+- `DELETE /v1/runtime/contexts/{context_id}`: release only that context. Releasing an inactive client does not clear another client's live sequence.
+
+All lifecycle endpoints require the owning `X-ARC-Client-ID`. Chat requests use both `X-ARC-Client-ID` and `X-ARC-Context-ID`. The regular `X-ARC-Session-ID` remains a correlation identifier and is not a substitute for the context owner.
+
+### Storage, limits and recovery
+
+Context state is process-local and stored in host RAM, not in GPU VRAM or on disk. The default snapshot budget is 2 GiB for all contexts; the registry allows at most 64 contexts, retains each context's current message representation up to 16 MiB, and expires inactive contexts after one hour when the registry is next accessed. Snapshot eviction uses least-recently-used ordering. The model weights and preallocated KV buffers stay loaded; clearing a sequence makes its positions reusable but does not promise that `nvidia-smi` reports less allocated VRAM.
+
+Before a snapshot is accepted, the Runtime records compatibility metadata for the model file identity, model metadata, chat-template hash, llama-cpp-python version, context/KV configuration, RoPE metadata and registered adapters. Restores with a different fingerprint are rejected and fall back to prompt reconstruction. The Python-side llama.cpp score matrix is reduced to its final row in the host snapshot; the binding forces a fresh token evaluation after restore, avoiding a large duplicate score matrix per client. When the installed binding exposes the native state-size query, the Runtime checks the estimated snapshot size before allocating the serialized state buffer.
+
+If a snapshot cannot be created or the RAM budget cannot accommodate it, the Runtime does not clear the currently active sequence. The request that would cause the switch fails with HTTP 507, leaving the active context usable. If a snapshot is incompatible or fails to load, its binary copy is discarded and the next request rebuilds from that context's bounded messages. If the Runtime process restarts, all context IDs and snapshots are lost: the Client must create a new context from its own archive, summary and recent messages.
+
+The Runtime's retained message representation exists only to render and restore inference state. The Client remains the source of truth for full history, tool results, documents, assets, summary provenance and long-term Memory. The Runtime does not silently summarize older messages or archive large tool outputs. Existing `context_overflow="truncate"` behavior still removes oldest complete turns when the exact rendered prompt exceeds the budget; `reject` still returns HTTP 413. The Client should compact/archive and rehydrate deliberately before hitting that point.
+
+A global `POST /v1/runtime/cache/clear` remains administrative: it clears the live sequence and invalidates all binary snapshots while leaving bounded context messages available for reconstruction. It is not the normal way to suspend one client.
+
 
 ## Streaming and Tool Calls
 
@@ -641,6 +697,11 @@ ARC_RUNTIME_MAX_OUTPUT_TOKENS=3072
 ARC_RUNTIME_MAX_TOOL_CALL_TOKENS=4096
 ARC_RUNTIME_CONTEXT_SAFETY_MARGIN=16
 
+# Retained inference contexts (process-local host-RAM snapshots)
+ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES=2147483648
+ARC_RUNTIME_CONTEXT_IDLE_TTL_S=3600
+ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES=16777216
+
 # Runtime
 ARC_RUNTIME_PORT=7842
 ARC_RUNTIME_GEN_TIMEOUT_S=300
@@ -684,6 +745,9 @@ The configured model path must point to an existing GGUF file.
 | `ARC_RUNTIME_KV_CACHE_TYPE_V`       |   `f16` | KV cache value format: `f16`, `q8_0`, or `q4_0`      |
 | `ARC_RUNTIME_GEN_TIMEOUT_S`         |   `300` | Maximum generation operation timeout in seconds      |
 | `ARC_RUNTIME_CONTEXT_SAFETY_MARGIN` |    `16` | Reserved safety margin in context tokens             |
+| `ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES` | `2147483648` | Maximum total host-RAM snapshot storage (2 GiB) |
+| `ARC_RUNTIME_CONTEXT_IDLE_TTL_S` | `3600` | Expire inactive contexts after this many seconds when accessed (minimum 60) |
+| `ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES` | `16777216` | Maximum serialized prompt-message state per context (16 MiB) |
 | `ARC_RUNTIME_MAX_OUTPUT_TOKENS`     |  `3072` | Default generation budget for ordinary output        |
 | `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS`  |  `4096` | Default generation budget for tool-enabled requests  |
 
@@ -766,15 +830,17 @@ Debug tracing can expose detailed prompt and parser information. Disable it duri
 
 ## Runtime Resource Management
 
-The runtime maintains one shared main model context and serializes operations against it.
+The runtime maintains one shared main model context and serializes operations against it. Legacy requests remain stateless; requests that carry both ARC client and context headers opt into retained state.
 
 ### KV cache behavior
 
-After each chat or completion request, the active KV sequence contents are cleared.
+For a retained context, the active llama.cpp sequence remains live after a successful turn so the next appended prompt can reuse its cached prefix. When another client context is activated, the current sequence is saved to bounded host RAM before being cleared. A compatible inactive snapshot can later be restored without reloading model weights. A failed save never clears the active context.
 
-This prevents a later request from reusing another request's prompt state. It does not unload model weights or deallocate the preallocated KV buffer. Consequently, GPU memory usage reported by `nvidia-smi` may remain high even after a request completes.
+Without a retained context, chat and completion requests still begin from a clean sequence and clear their KV state after generation. This preserves existing OpenAI-compatible isolation semantics.
 
-`POST /v1/runtime/cache/clear` clears the active global sequence after earlier queued inference operations have completed. It is a global runtime operation, not a per-client or per-agent cache.
+Clearing KV sequence contents makes positions reusable but does not deallocate the preallocated KV buffer or return its reserved VRAM to the operating system. Consequently, `nvidia-smi` may continue to report high allocated VRAM.
+
+`POST /v1/runtime/cache/clear` is an explicit global administrative operation. It clears the live sequence and invalidates every binary context snapshot, while retaining in-process message representations for reconstruction. Use the per-context suspend/release endpoints for ordinary client lifecycle operations.
 
 ### Model lifecycle
 

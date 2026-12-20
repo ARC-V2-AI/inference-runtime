@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ARC V2 Inference Runtime",
-    "version": "0.3.11"
+    "version": "0.3.12"
   },
   "paths": {
     "/v1": {
@@ -71,7 +71,29 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": false,
+            "description": "Required together with X-ARC-Context-ID when using retained-context delta messages.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-ARC-Context-ID",
+            "in": "header",
+            "required": false,
+            "description": "Opt into retained context mode. When present, request.messages contains only new messages since the previous successful turn.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ]
       }
     },
     "/v1/completions": {
@@ -318,7 +340,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Global administrative clear. Clears the active KV sequence and invalidates all binary context snapshots, while retaining process-local message state for reconstruction. Does not deallocate the preallocated VRAM buffer."
       }
     },
     "/v1/models": {
@@ -474,6 +497,235 @@
           },
           "400": {
             "description": "Invalid tool registry or request"
+          }
+        }
+      }
+    },
+    "/v1/runtime/contexts": {
+      "post": {
+        "summary": "Create Runtime Context",
+        "description": "Create a process-local retained inference context owned by X-ARC-Client-ID. Messages are bounded prompt state, not a durable conversation archive.",
+        "operationId": "create_runtime_context_v1_runtime_contexts_post",
+        "parameters": [
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeContextCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid client identifier or request"
+          },
+          "507": {
+            "description": "Runtime context registry or message-state capacity exceeded"
+          }
+        }
+      }
+    },
+    "/v1/runtime/contexts/{context_id}": {
+      "get": {
+        "summary": "Runtime Context Status",
+        "operationId": "runtime_context_status_v1_runtime_contexts__context_id__get",
+        "parameters": [
+          {
+            "name": "context_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Context not found or not owned by this client"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Release Runtime Context",
+        "description": "Release only the addressed context. Releasing an inactive context does not clear another client's active sequence.",
+        "operationId": "release_runtime_context_v1_runtime_contexts__context_id__delete",
+        "parameters": [
+          {
+            "name": "context_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Context not found or not owned by this client"
+          }
+        }
+      }
+    },
+    "/v1/runtime/contexts/{context_id}/suspend": {
+      "post": {
+        "summary": "Suspend Runtime Context",
+        "description": "Save the active llama.cpp context to a bounded host-RAM snapshot, then release its live KV sequence. Model weights remain loaded.",
+        "operationId": "suspend_runtime_context_v1_runtime_contexts__context_id__suspend_post",
+        "parameters": [
+          {
+            "name": "context_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Context not found or not owned by this client"
+          },
+          "409": {
+            "description": "Context lifecycle conflict"
+          },
+          "507": {
+            "description": "Snapshot could not fit in the configured host-RAM budget; the currently active context remains live"
+          }
+        }
+      }
+    },
+    "/v1/runtime/contexts/{context_id}/resume": {
+      "post": {
+        "summary": "Resume Runtime Context",
+        "description": "Restore a compatible host-RAM snapshot. If absent or incompatible, report reconstruction from retained messages for the next chat request.",
+        "operationId": "resume_runtime_context_v1_runtime_contexts__context_id__resume_post",
+        "parameters": [
+          {
+            "name": "context_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-ARC-Client-ID",
+            "in": "header",
+            "required": true,
+            "description": "Opaque owner identifier. Required for all retained-context operations.",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Context not found or not owned by this client"
+          },
+          "409": {
+            "description": "Context lifecycle conflict"
+          },
+          "507": {
+            "description": "Snapshot could not fit in the configured host-RAM budget; the currently active context remains live"
           }
         }
       }
@@ -1772,6 +2024,20 @@
           "original_source",
           "source"
         ]
+      },
+      "RuntimeContextCreateRequest": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "type": "array",
+            "title": "Messages",
+            "description": "Optional initial prompt messages. The Runtime retains only bounded process-local prompt state."
+          }
+        },
+        "type": "object",
+        "title": "RuntimeContextCreateRequest"
       }
     }
   }

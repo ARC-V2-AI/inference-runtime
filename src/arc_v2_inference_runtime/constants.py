@@ -79,3 +79,8 @@ ARC_RUNTIME_AUDIO_AUTO_DOWNLOAD = Constant(default=True, type=bool)
 # Conservative context reservations for native non-text inputs (actual usage is backend-specific).
 ARC_RUNTIME_AUDIO_TOKEN_RESERVATION = Constant(default=2048, type=int)
 ARC_RUNTIME_VIDEO_TOKEN_RESERVATION = Constant(default=4096, type=int)
+
+# Process-local inference-context and KV snapshot bounds.
+ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES = Constant(default=2 * 1024**3, type=int)
+ARC_RUNTIME_CONTEXT_IDLE_TTL_S = Constant(default=3600, type=int)
+ARC_RUNTIME_CONTEXT_MESSAGES_MAX_BYTES = Constant(default=16 * 1024**2, type=int)

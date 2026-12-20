@@ -215,6 +215,12 @@ class CompletionRequest(GenerationRequest):
     prompt: str
 
 
+class RuntimeContextCreateRequest(BaseModel):
+    """Create a process-local inference context with optional trusted messages."""
+
+    messages: list[ChatMessage] = Field(default_factory=list)
+
+
 class EmbeddingRequest(BaseModel):
     input: str | list[str]
     input_type: Literal["raw", "query", "document"] = "raw"

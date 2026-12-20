@@ -53,6 +53,10 @@ from arc_v2_inference_runtime.engine.context_manager import (
     fit_chat_context,
     validate_prompt_fits,
 )
+from arc_v2_inference_runtime.engine.context_store import (
+    ContextStoreError,
+    RuntimeContextStore,
+)
 from arc_v2_inference_runtime.engine.grammar import build_tool_call_grammar
 from arc_v2_inference_runtime.engine.model import Model
 from arc_v2_inference_runtime.engine.model_types import (
@@ -146,6 +150,11 @@ class Engine:
         self.config = config
         self._model: Model | None = None
         self._queue = RequestQueue()
+        self._contexts = RuntimeContextStore(
+            snapshot_max_bytes=config.context_snapshot_max_bytes,
+            idle_ttl_s=config.context_idle_ttl_s,
+            messages_max_bytes=config.context_messages_max_bytes,
+        )
         self._embedding_model: Llama | None = None
         self._embedding_model_name: str | None = None
         self._embedding_lock = asyncio.Lock()
@@ -357,19 +366,103 @@ class Engine:
 
         return req.model_copy(update={"max_output_tokens": output_tokens})
 
-    async def clear_kv_cache(self) -> dict[str, Any]:
-        """Clear the active shared sequence after all earlier queued work.
+    @property
+    def contexts(self) -> RuntimeContextStore:
+        return self._contexts
 
-        This makes KV positions reusable; it does not deallocate the KV buffer
-        or return its reserved VRAM to the operating system.
-        """
+    def context_lock(self, context_id: str, owner_client_id: str) -> asyncio.Lock:
+        return self._contexts.context_lock(context_id, owner_client_id)
+
+    def create_context(self, owner_client_id: str, messages: list | None = None) -> dict[str, Any]:
+        return self._contexts.create(owner_client_id, messages)
+
+    def context_messages(self, context_id: str, owner_client_id: str) -> list:
+        return self._contexts.messages(context_id, owner_client_id)
+
+    def validate_context_messages(
+        self, messages: list, *, reserve_bytes: int = 0
+    ) -> int:
+        return self._contexts.validate_messages(messages, reserve_bytes=reserve_bytes)
+
+    def replace_context_messages(
+        self, context_id: str, owner_client_id: str, messages: list, *, prompt_tokens: int = 0
+    ) -> dict[str, Any]:
+        return self._contexts.replace_messages(
+            context_id, owner_client_id, messages, prompt_tokens=prompt_tokens
+        )
+
+    def context_status(self, context_id: str, owner_client_id: str) -> dict[str, Any]:
+        return self._contexts.status(context_id, owner_client_id)
+
+    def _start_context_generation(
+        self, context_id: str | None, owner_client_id: str | None
+    ) -> None:
+        with self._model_access_lock:
+            if context_id is None:
+                self._contexts.prepare_stateless(self.model)
+                return
+            if owner_client_id is None:
+                raise ContextStoreError("X-ARC-Client-ID is required for retained contexts")
+            self._contexts.activate(context_id, owner_client_id, self.model)
+
+    def _finish_context_generation(
+        self,
+        context_id: str | None,
+        owner_client_id: str | None,
+        completed: bool,
+    ) -> None:
+        with self._model_access_lock:
+            if context_id is None:
+                self.model.clear_kv_cache()
+                return
+            if owner_client_id is None:
+                self.model.clear_kv_cache()
+                return
+            if completed:
+                self._contexts.finish_active(context_id, owner_client_id)
+            else:
+                self._contexts.abort_active(context_id, owner_client_id, self.model)
+
+    async def _run_context_operation(self, operation):
+        result: dict[str, Any] | None = None
+
+        def _run(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            if cancel_event.is_set():
+                return
+            with self._model_access_lock:
+                yield operation()
+
+        async for item in self._queue.submit(
+            _run, timeout_s=self.config.generation_timeout_s
+        ):
+            result = item
+        if result is None:
+            raise RuntimeError("Context lifecycle operation did not execute")
+        return result
+
+    async def suspend_context(self, context_id: str, owner_client_id: str) -> dict[str, Any]:
+        return await self._run_context_operation(
+            lambda: self._contexts.suspend(context_id, owner_client_id, self.model)
+        )
+
+    async def resume_context(self, context_id: str, owner_client_id: str) -> dict[str, Any]:
+        return await self._run_context_operation(
+            lambda: self._contexts.resume(context_id, owner_client_id, self.model)
+        )
+
+    async def release_context(self, context_id: str, owner_client_id: str) -> dict[str, Any]:
+        return await self._run_context_operation(
+            lambda: self._contexts.release(context_id, owner_client_id, self.model)
+        )
+
+    async def clear_kv_cache(self) -> dict[str, Any]:
+        """Globally clear live KV and all binary snapshots, retaining messages for rebuild."""
 
         def _clear(cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
             if cancel_event.is_set():
                 return
             with self._model_access_lock:
-                self.model.clear_kv_cache()
-                yield {"cleared": True, "active_sequence_tokens": 0}
+                yield self._contexts.clear_all(self.model)
 
         result: dict[str, Any] | None = None
         async for item in self._queue.submit(
@@ -394,13 +487,14 @@ class Engine:
             "max_output_tokens": int(self.config.max_output_tokens),
             "max_tool_call_tokens": int(self.config.max_tool_call_tokens),
             "queue": self._queue.status(),
+            "contexts": self._contexts.snapshot_status(),
             "audio_stt": self._audio_fallback.status(),
             "embedding_model": {
                 "loaded": self._embedding_model is not None,
                 "name": self.embedding_model_name,
             },
             "kv_cache": {
-                "mode": "ephemeral",
+                "mode": "single_active_sequence_with_optional_retained_contexts",
                 "active_sequence_tokens": int(self._model.instance.n_tokens)
                 if loaded
                 else 0,
@@ -826,13 +920,18 @@ class Engine:
     async def generate_chat(
         self,
         req: ChatRequest,
+        *,
+        context_id: str | None = None,
+        context_owner_id: str | None = None,
     ) -> AsyncIterator[GenerationChunk]:
-        # The HTTP layer fits once before returning a streaming response so
-        # context errors can be returned as an HTTP status rather than an SSE
-        # error after the response headers have been sent.
+        # The HTTP layer fits the rendered prompt before returning a response.
+        # Context activation/snapshotting itself remains serialized in the
+        # generation worker so it cannot race with another model operation.
         context = self._prepare_chat(req)
         if has_native_multimodal_parts(req.messages):
-            async for chunk in self._generate_multimodal_chat(req, context):
+            async for chunk in self._generate_multimodal_chat(
+                req, context, context_id=context_id, context_owner_id=context_owner_id
+            ):
                 yield chunk
             return
 
@@ -871,7 +970,11 @@ class Engine:
         def _run(cancel_event: threading.Event) -> Iterator[GenerationChunk]:
             last_finish: str | None = None
             raw_parts: list[str] = []
+            completed = False
+            context_started = False
             try:
+                self._start_context_generation(context_id, context_owner_id)
+                context_started = True
                 with self._model_access_lock:
                     for output in self.model.instance(
                         prompt_token_ids,  # llama.cpp accepts pre-tokenized prompts
@@ -955,6 +1058,7 @@ class Engine:
                             else (last_finish or "stop")
                         )
                     )
+                    completed = True
                     yield GenerationChunk(
                         event=ParsedEvent(kind="content", text=""),
                         finish_reason=final_finish,
@@ -966,14 +1070,13 @@ class Engine:
                 logger.exception("Chat generation failed")
                 raise
             finally:
-                # A request never owns a persistent sequence. Clear the
-                # underlying sequence contents after success, cancellation or
-                # failure. The preallocated KV buffer remains for reuse.
-                try:
-                    with self._model_access_lock:
-                        self.model.clear_kv_cache()
-                except Exception:
-                    logger.exception("Failed to clear KV cache after chat request")
+                if context_started:
+                    try:
+                        self._finish_context_generation(
+                            context_id, context_owner_id, completed
+                        )
+                    except Exception:
+                        logger.exception("Failed to finalize KV context after chat request")
 
         async for chunk in self._queue.submit(
             _run,
@@ -982,7 +1085,12 @@ class Engine:
             yield chunk
 
     async def _generate_multimodal_chat(
-        self, req: ChatRequest, context: _ChatGeneration
+        self,
+        req: ChatRequest,
+        context: _ChatGeneration,
+        *,
+        context_id: str | None = None,
+        context_owner_id: str | None = None,
     ) -> AsyncIterator[GenerationChunk]:
         """Generate chats containing media through the active native chat handler."""
         prompt_tokens = self._count_prompt_with_media(context.prompt, req.messages)
@@ -1024,6 +1132,8 @@ class Engine:
             raw_for_count: list[str] = []
             structured_tool_calls = 0
             last_finish: str | None = None
+            completed = False
+            context_started = False
             protocol = self.model.protocol
             tool_schemas = {
                 tool.function.name: (tool.function.parameters or {}).get(
@@ -1038,6 +1148,8 @@ class Engine:
                 initial_mode=context.initial_mode,
             )
             try:
+                self._start_context_generation(context_id, context_owner_id)
+                context_started = True
                 with self._model_access_lock:
                     stream = create_chat_completion_compatible(
                         self.model.instance, kwargs, template_kwargs
@@ -1131,6 +1243,7 @@ class Engine:
                     if incomplete
                     else None
                 )
+                completed = True
                 yield GenerationChunk(
                     event=ParsedEvent(kind="content", text=""),
                     finish_reason=final_reason,
@@ -1141,13 +1254,15 @@ class Engine:
                 logger.exception("Native multimodal chat generation failed")
                 raise
             finally:
-                try:
-                    with self._model_access_lock:
-                        self.model.clear_kv_cache()
-                except Exception:
-                    logger.exception(
-                        "Failed to clear KV cache after multimodal request"
-                    )
+                if context_started:
+                    try:
+                        self._finish_context_generation(
+                            context_id, context_owner_id, completed
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to finalize KV context after multimodal request"
+                        )
 
         async for chunk in self._queue.submit(
             _run, timeout_s=self.config.generation_timeout_s
@@ -1170,7 +1285,10 @@ class Engine:
         def _run(cancel_event: threading.Event) -> Iterator[GenerationChunk]:
             last_finish: str | None = None
             raw_parts: list[str] = []
+            context_started = False
             try:
+                self._start_context_generation(None, None)
+                context_started = True
                 with self._model_access_lock:
                     for output in self.model.instance(
                         prompt_token_ids,
@@ -1210,13 +1328,13 @@ class Engine:
                         finish_reason=last_finish or "stop", usage=usage
                     )
             finally:
-                try:
-                    with self._model_access_lock:
-                        self.model.clear_kv_cache()
-                except Exception:
-                    logger.exception(
-                        "Failed to clear KV cache after completion request"
-                    )
+                if context_started:
+                    try:
+                        self._finish_context_generation(None, None, False)
+                    except Exception:
+                        logger.exception(
+                            "Failed to clear KV cache after completion request"
+                        )
 
         async for chunk in self._queue.submit(
             _run,
