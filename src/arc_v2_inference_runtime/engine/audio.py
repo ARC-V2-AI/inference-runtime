@@ -88,7 +88,7 @@ def decode_audio_bytes(
         "-loglevel", "error",
         "-i", "pipe:0",
         "-vn",
-        "-t", str(max_duration_s),
+        "-t", str(max_duration_s + 1),
         "-ac", "1",
         "-ar", str(sample_rate),
         "-f", "f32le",
@@ -115,6 +115,8 @@ def decode_audio_bytes(
     samples = np.frombuffer(completed.stdout, dtype="<f4").copy()
     if samples.size == 0:
         raise ValueError("Audio file contains no decodable samples")
+    if samples.size > sample_rate * max_duration_s:
+        raise ValueError(f"Audio duration exceeds the {max_duration_s} second limit")
     if not np.isfinite(samples).all():
         raise ValueError("Audio decoder returned non-finite samples")
     return np.clip(samples, -1.0, 1.0)
