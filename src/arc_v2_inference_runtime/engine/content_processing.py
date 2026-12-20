@@ -412,7 +412,16 @@ def _extract_file(
     metadata: dict[str, Any] = {"modality": "document"}
     if kind in {"text", "markdown", "json", "code", "csv", "tsv"}:
         try:
-            return raw.decode("utf-8-sig"), "builtin-text", metadata, warnings
+            processor = {
+                "code": "verbatim",
+                "json": "builtin-json",
+                "csv": "python-csv",
+                "tsv": "python-csv",
+            }.get(kind, "builtin-text")
+            extracted = raw.decode("utf-8")
+            if len(extracted) > _MAX_EXTRACTED_CHARS:
+                raise ValueError("Extracted text exceeds the 1,000,000-character processing limit")
+            return extracted, processor, metadata, warnings
         except UnicodeDecodeError as exc:
             raise ValueError("Text files must use UTF-8 encoding") from exc
     if kind == "pdf":
@@ -498,17 +507,25 @@ def _extract_file(
             if len(sheet_names) > len(selected):
                 warnings.append("Worksheet limit reached; only the first 20 sheets were processed.")
             parts: list[str] = []
+            character_count = 0
             for name in selected:
                 _check_processing_deadline(deadline)
                 sheet = workbook[name]
-                parts.append(f"[Sheet: {name}]")
-                for row_index, row in enumerate(sheet.iter_rows(values_only=True)):
+                sheet_rows = sheet.max_row
+                sheet_columns = sheet.max_column
+                if sheet_rows and sheet_rows > 10000:
+                    warnings.append(f"Row limit reached in worksheet '{name}'.")
+                if sheet_columns and sheet_columns > 256:
+                    warnings.append(f"Column limit reached in worksheet '{name}'.")
+                heading = f"[Sheet: {name}]"
+                parts.append(heading)
+                character_count += len(heading) + 1
+                for row in sheet.iter_rows(values_only=True, max_row=10000, max_col=256):
                     _check_processing_deadline(deadline)
-                    if row_index >= 10000:
-                        warnings.append(f"Row limit reached in worksheet '{name}'.")
-                        break
-                    parts.append("\t".join("" if value is None else str(value) for value in row))
-                    if sum(map(len, parts)) >= _MAX_EXTRACTED_CHARS:
+                    row_text = "\t".join("" if value is None else str(value) for value in row)
+                    parts.append(row_text)
+                    character_count += len(row_text) + 1
+                    if character_count >= _MAX_EXTRACTED_CHARS:
                         warnings.append("Extracted text limit reached; workbook output was truncated.")
                         return "\n".join(parts)[:_MAX_EXTRACTED_CHARS], "openpyxl", metadata, warnings
             return "\n".join(parts)[:_MAX_EXTRACTED_CHARS], "openpyxl", metadata, warnings
@@ -608,10 +625,13 @@ def process_content(
             "profile": "code" if detected == "code" else request.profile,
         })
         result = process_content(parsed_request, _deadline=deadline)
+        selected_processor = processor
+        if request.compression_level == 0 and detected in {"json", "csv", "tsv"}:
+            selected_processor = "builtin-text"
         return result.model_copy(update={
             "content_type": mapped_type,
             "detected_type": detected,
-            "processor": processor,
+            "processor": selected_processor,
             "modality_metadata": metadata,
             "source_size_bytes": len(raw),
             "source_sha256": hashlib.sha256(raw).hexdigest(),
@@ -678,7 +698,9 @@ def process_content(
     if request.content_type == "json" or request.profile == "structured":
         try:
             parsed = json.loads(
-                original, parse_float=Decimal, parse_constant=_reject_json_constant
+                original.removeprefix("\\ufeff"),
+                parse_float=Decimal,
+                parse_constant=_reject_json_constant,
             )
         except json.JSONDecodeError as exc:
             raise ValueError(

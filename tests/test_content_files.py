@@ -53,6 +53,28 @@ class ContentFileProcessingTests(unittest.TestCase):
         self.assertEqual(result.content, raw.decode("utf-8"))
         self.assertEqual(result.source_sha256, hashlib.sha256(raw).hexdigest())
 
+    def test_utf8_bom_is_preserved_at_level_zero(self):
+        raw = b"\\xef\\xbb\\xbf# Heading\\r\\n"
+        result = process_content(
+            ContentProcessRequest(
+                file_base64=base64.b64encode(raw).decode("ascii"),
+                filename="notes.md",
+                compression_level=0,
+            )
+        )
+        self.assertTrue(result.content.startswith("\\ufeff"))
+        self.assertEqual(result.source_sha256, hashlib.sha256(raw).hexdigest())
+
+    def test_extracted_text_limit_is_rejected_without_truncating_source(self):
+        raw = ("a" * 1_000_001).encode("utf-8")
+        with self.assertRaises(ValueError):
+            process_content(
+                ContentProcessRequest(
+                    file_base64=base64.b64encode(raw).decode("ascii"),
+                    filename="large.txt",
+                )
+            )
+
     def test_false_pdf_extension_is_not_trusted(self):
         raw = b"not a pdf document"
         result = process_content(

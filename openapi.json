@@ -1092,7 +1092,29 @@
             ],
             "default": null
           }
-        }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "content"
+            ],
+            "not": {
+              "required": [
+                "file_base64"
+              ]
+            }
+          },
+          {
+            "required": [
+              "file_base64"
+            ],
+            "not": {
+              "required": [
+                "content"
+              ]
+            }
+          }
+        ]
       },
       "EmbeddingRequest": {
         "properties": {

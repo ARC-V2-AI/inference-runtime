@@ -471,7 +471,7 @@ Processing limits are enforced by the Runtime and returned by `GET /v1/runtime/c
 | Office uncompressed archive size | 80 MiB |
 | Per-member compression ratio | 100:1 |
 | CSV/TSV rows | 50,000 |
-| CSV/TSV columns per row | 256 |
+| CSV/TSV columns per row | 256 |\n| XLSX worksheets | 20 |\n| XLSX rows per worksheet | 10,000 |\n| XLSX columns per worksheet | 256 |
 | Processing budget | 30 seconds, checked cooperatively during parser work |
 
 The 30-second budget is cooperative, not an operating-system process kill; an underlying third-party parser call cannot always be interrupted while executing. File byte limits apply before parsing. Parser failures return an HTTP 400 response with a generic extraction error rather than echoing document contents.
