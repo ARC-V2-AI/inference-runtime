@@ -466,18 +466,18 @@ Inline `data:` URLs are supported by default. Remote media URL fetching is disab
 
 The Runtime exposes local speech synthesis independently from chat generation. Moonshine Voice is loaded lazily on the first synthesis request and retains only the active language/voice synthesizer. The API returns WAV audio; the provider runs locally and can select a Piper voice from Moonshine's bundled voice catalogue when the primary voice cannot be loaded or synthesized.
 
-\`\`\`bash
-curl http://127.0.0.1:7842/v1/audio/speech \\\\
-  -H "Content-Type: application/json" \\\\
+```bash
+curl http://127.0.0.1:7842/v1/audio/speech \\
+  -H "Content-Type: application/json" \\
   -d '{
     "input": "Hallo! This is ARC speaking.",
     "language": "de",
     "response_format": "wav"
-  }' \\\\
+  }' \\
   --output arc-response.wav
-\`\`\`
+```
 
-The optional \`voice\` field selects a Moonshine voice identifier. Use \`GET /v1/runtime/audio/providers\` to inspect available languages, the active TTS voice, whether a synthesizer is loaded, and STT status. The TTS request accepts a specific language/locale; mixed-language text should be split into language segments by the SDK and synthesized sequentially.
+The optional `voice` field selects a Moonshine voice identifier. Use `GET /v1/runtime/audio/providers` to inspect available languages, the active TTS voice, whether a synthesizer is loaded, and STT status. The TTS request accepts a specific language/locale; mixed-language text should be split into language segments by the SDK and synthesized sequentially.
 
 The TTS provider is lazy and does not reserve GPU memory for the main inference model. It keeps one synthesizer loaded at a time; switching language or voice replaces the previous synthesizer. The Piper fallback is selected from the Piper voices exposed by Moonshine Voice, avoiding a second standalone TTS runtime.
 
