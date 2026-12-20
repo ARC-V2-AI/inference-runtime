@@ -135,6 +135,32 @@ def _publish_request_event(
     )
 
 
+def _publish_tool_call_incomplete(
+    hub: RuntimeEventHub,
+    request: Request,
+    request_id: str,
+    warning: str | None,
+    finish_reason: str | None,
+    usage: dict[str, Any] | None = None,
+) -> None:
+    """Publish an explicit failure event for discarded, incomplete native tool calls."""
+    if not warning or not warning.startswith("tool_call_incomplete:"):
+        return
+    _publish_request_event(
+        hub,
+        request,
+        request_id,
+        "tool_call_incomplete",
+        stage="tool_call",
+        status="failed",
+        message=warning,
+        details={
+            "finish_reason": finish_reason,
+            **(usage or {}),
+        },
+    )
+
+
 def version_string(path: str) -> str:
     return f"{VERSION}{path}"
 
@@ -818,6 +844,9 @@ async def _chat_completions_impl(
                     raise RuntimeError(
                         "Retained-context generation ended without a terminal completion chunk"
                     )
+                _publish_tool_call_incomplete(
+                    hub, request, request_id, acc.warning, acc.finish_reason, acc.usage
+                )
                 _publish_request_event(hub, request, request_id, "request_completed", stage="generation", status="completed",
                     message="Chat generation completed", details=acc.usage,
                 )
@@ -854,6 +883,9 @@ async def _chat_completions_impl(
             context_id, context_owner_id, [*fitted.messages, message],
             prompt_tokens=int(budget["prompt_tokens"]),
         )
+    _publish_tool_call_incomplete(
+        hub, request, request_id, acc.warning, acc.finish_reason, acc.usage
+    )
     _publish_request_event(hub, request, request_id, "request_completed", stage="generation", status="completed",
         message="Chat generation completed", details=acc.usage,
     )

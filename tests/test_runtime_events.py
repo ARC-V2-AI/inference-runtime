@@ -42,6 +42,24 @@ class RuntimeEventHubTests(unittest.TestCase):
         self.assertEqual(hub.dropped[subscriber], 1)
         hub.unsubscribe(subscriber)
 
+    def test_incomplete_tool_call_is_a_critical_event(self):
+        hub = RuntimeEventHub(history_size=10, subscriber_buffer=1)
+        subscriber, queue = hub.subscribe("req")
+        hub.publish(
+            "req", "progress", stage="generation",
+            status="running", message="Generating",
+        )
+        hub.publish(
+            "req", "tool_call_incomplete", stage="tool_call",
+            status="failed", message="tool_call_incomplete: xml_param_value",
+        )
+        event = queue.get_nowait()
+        self.assertEqual(event.event_type, "tool_call_incomplete")
+        self.assertEqual(event.status, "failed")
+        self.assertIn("xml_param_value", event.message)
+        self.assertEqual(hub.dropped[subscriber], 1)
+        hub.unsubscribe(subscriber)
+
     def test_last_event_id_parsing(self):
         self.assertEqual(parse_last_event_id("req-1:42"), ("req-1", 42))
         self.assertEqual(parse_last_event_id("invalid"), (None, 0))
