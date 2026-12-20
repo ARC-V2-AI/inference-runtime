@@ -17,6 +17,7 @@ It is designed to run as an ARC-managed service. Applications and other ARC serv
 - [Streaming and Tool Calls](#streaming-and-tool-calls)
 - [Multimodal Inputs](#multimodal-inputs)
 - [Runtime Content Processing](#runtime-content-processing)
+- [Runtime Events and Tool-Code Validation](#runtime-events-and-tool-code-validation)
 - [Configuration](#configuration)
   - [Environment File](#environment-file)
   - [Model Configuration](#model-configuration)
@@ -190,7 +191,11 @@ All inference endpoints are available under `/v1`.
 | POST   | `/embeddings`           | Generate embeddings                                              |
 | POST   | `/tokenize`             | Token counts and optional token IDs                              |
 | POST   | `/context/inspect`      | Inspect the rendered prompt and context budget                   |
-| POST   | `/content/process`      | Normalize, deduplicate, and extractively process text/JSON       |
+| POST   | `/content/process`      | Normalize and process inline text or bounded document uploads   |
+| GET    | `/runtime/content/processors` | Available document processors and enforced input limits      |
+| GET    | `/runtime/events`        | Separate request-correlated ARC lifecycle event stream          |
+| GET    | `/runtime/events/status` | Event history, subscriber and dropped-event diagnostics          |
+| POST   | `/runtime/tool-code/validate` | Static validation and deterministic repair of Python tool programs |
 | GET    | `/runtime/capabilities` | Active model, native and fallback modalities                     |
 | GET    | `/model`                | Active model metadata and capabilities                           |
 | GET    | `/models`               | Model listing                                                    |
@@ -388,9 +393,11 @@ Inline `data:` URLs are supported by default. Remote media URL fetching is disab
 
 ## Runtime Content Processing
 
-`POST /v1/content/process` provides deterministic, low-cost primitives. It does not replace the client-side document ingestion, AST/Tree-sitter processing, embedding similarity, or agent context archive. It accepts plain text or JSON and returns processed content, exact/near-duplicate metadata, source SHA-256, reduction statistics, and warnings.
+`POST /v1/content/process` accepts inline text or a base64-encoded file. The Runtime validates the bytes, selects a processor from the detected format, and returns detected type, processor name, source SHA-256, output/reduction statistics, modality metadata, warnings and processing duration. It does not archive the original input; the client/session store remains the source archive.
 
-Example:
+The endpoint supports built-in text, Markdown, JSON, CSV/TSV, and source-code handling. PDF and Office extraction are enabled only when their optional Python packages are installed. Check `GET /v1/runtime/content/processors` for the capabilities of the running installation.
+
+### Inline text
 
 ```json
 {
@@ -401,20 +408,165 @@ Example:
 }
 ```
 
-The six compression levels are:
+### File upload
 
-| Level | Behavior                                                                                                                                          |
-| ----: | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-|     0 | Raw input, unchanged byte-for-byte at the text level                                                                                              |
-|     1 | Safe Unicode/newline/whitespace normalization; JSON is compactly serialized                                                                       |
-|     2 | Exact text-block deduplication with occurrence metadata; JSON deduplicates repeated object records but preserves repeated scalar values and order |
-|     3 | Level 2 plus near-duplicate grouping using token-shingle Jaccard similarity                                                                       |
-|     4 | More aggressive lexical information-density filtering                                                                                             |
-|     5 | Maximum lexical filtering; highly lossy and not semantic understanding                                                                            |
+The Runtime does not require the caller to choose a compression strategy or MIME type for common document formats. Filename/MIME values are hints; file signatures and content validation are used before selecting a parser.
+
+```json
+{
+  "filename": "report.pdf",
+  "mime_type": "application/pdf",
+  "file_base64": "JVBERi0xLjQK...",
+  "profile": "agent",
+  "compression_level": 1
+}
+```
+
+Example response fields:
+
+```json
+{
+  "detected_type": "pdf",
+  "processor": "pypdf",
+  "source_sha256": "<sha256 of original file bytes>",
+  "source_size_bytes": 382901,
+  "processing_time_ms": 34.2,
+  "supported": true,
+  "partial": false,
+  "source_required_for_recovery": true,
+  "modality_metadata": {"modality": "document", "pages_total": 12, "pages_processed": 12},
+  "warnings": []
+}
+```
+
+The example values illustrate the response shape, not a performance guarantee. Unsupported or unavailable formats return `supported=false` and an explanatory warning; partial extraction sets `partial=true`. Scanned PDFs are not automatically OCR'd. The capability response reports whether Tesseract is installed, but this content processor does not invoke OCR.
+
+### Formats and bounded processing
+
+| Format | Runtime behavior |
+| --- | --- |
+| Text / Markdown / JSON | Built-in UTF-8 extraction and existing deterministic processing |
+| CSV / TSV | Parsed and canonically serialized; row order and duplicate rows are preserved |
+| Source code | Preserved verbatim at every compression level; no lossy code rewrite |
+| PDF | Optional text extraction with `pypdf`; scanned pages require an external OCR workflow |
+| DOCX | Optional text/table extraction with `python-docx` |
+| PPTX | Optional slide text/table extraction with `python-pptx` |
+| XLSX | Optional worksheet extraction with `openpyxl` |
+| Image / audio / video | Submit through `/v1/chat/completions` so existing native adapters or configured fallbacks handle the modality; this endpoint does not decode media |
+
+Optional document parsers can be installed into the Runtime environment with:
+
+```bash
+uv pip install "pypdf>=5" "python-docx>=1.1" "python-pptx>=1.0" "openpyxl>=3.1"
+```
+
+Processing limits are enforced by the Runtime and returned by `GET /v1/runtime/content/processors`:
+
+| Limit | Value |
+| --- | ---: |
+| Inline text or decoded upload | 20 MiB |
+| Extracted text | 1,000,000 characters |
+| PDF pages / PPTX slides | 100 |
+| Office archive members | 2,048 |
+| Office uncompressed archive size | 80 MiB |
+| Per-member compression ratio | 100:1 |
+| CSV/TSV rows | 50,000 |
+| CSV/TSV columns per row | 256 |
+| Processing budget | 30 seconds, checked cooperatively during parser work |
+
+The 30-second budget is cooperative, not an operating-system process kill; an underlying third-party parser call cannot always be interrupted while executing. File byte limits apply before parsing. Parser failures return an HTTP 400 response with a generic extraction error rather than echoing document contents.
+
+### Compression levels
+
+The levels remain compatible with the original text/JSON behavior. They are not a universal compression scale across file formats:
+
+| Level | Text / Markdown | JSON | CSV / TSV | Source code | Extracted PDF / Office text |
+| ----: | --- | --- | --- | --- | --- |
+| 0 | Exact pass-through | Exact pass-through | Exact pass-through | Exact pass-through | Extract then pass through extracted text |
+| 1 | Safe text normalization | Canonical compact JSON | Canonical CSV/TSV serialization | Verbatim | Text normalization |
+| 2 | Exact block deduplication | Exact duplicate object grouping | Canonical serialization; no row deduplication | Verbatim | Exact block deduplication |
+| 3 | Level 2 plus near-duplicate grouping | Existing JSON behavior | No near-deduplication | Verbatim | Level 2 plus near-duplicate grouping |
+| 4 | Lexical information-density filtering | Existing JSON behavior | No lexical filtering | Verbatim | Lexical information-density filtering |
+| 5 | Maximum lexical filtering; highly lossy | Existing JSON behavior | No lexical filtering | Verbatim | Maximum lexical filtering |
 
 For text deduplication, one original passage remains and a repetition annotation is appended. JSON duplicates are represented in the `repetitions` sidecar rather than by inserting non-JSON comments into the data. Exact block positions and occurrence counts are retained in that metadata.
 
-The runtime deliberately preserves code verbatim at all levels. Language-aware code compression requires AST/Tree-sitter processing and belongs in the inference client. Semantic document compression, query-aware ranking, embedding-based duplicate detection, and agent-history compaction also belong in the client. The runtime does not archive input sources: callers must retain the original content when `source_required_for_recovery` is true. Level 4/5 output can discard relevant information and should never replace the source of truth.
+For lossy outputs, keep the original file in the client/session archive and associate it with `source_sha256`. The Runtime does not persist assets, tool outputs or conversation history. Level 4/5 output can discard relevant information and must not replace the source of truth.
+
+## Runtime Events and Tool-Code Validation
+
+ARC-specific progress is delivered separately from the OpenAI-compatible endpoints. The default `/v1/chat/completions` and `/v1/completions` JSON and SSE bodies remain unchanged; ARC events are never inserted into those streams.
+
+### Correlation and subscription
+
+Clients may send the following optional headers with a request:
+
+| Header | Purpose |
+| --- | --- |
+| `X-ARC-Request-ID` | Client-generated request ID, echoed in the response and event payloads |
+| `X-ARC-Client-ID` | Opaque client correlation ID |
+| `X-ARC-Session-ID` | Opaque session correlation ID |
+| `X-ARC-Context-ID` | Opaque context correlation ID |
+| `X-ARC-Parent-Request-ID` | Parent request correlation ID |
+
+Identifiers must be ASCII and contain at most 128 characters from letters, digits, hyphen, underscore, period or colon. If `X-ARC-Request-ID` is omitted, the Runtime creates one and returns it in the `X-ARC-Request-ID` response header.
+
+Subscribe to `GET /v1/runtime/events?request_id=<id>` before submitting work, or reconnect using `Last-Event-ID: <request-id>:<sequence>`. The optional `after` query parameter can be used instead of the header. The stream uses standard SSE `event: arc` frames, a monotonically increasing per-request `sequence`, a stable `event_id`, and UTC timestamps. A comment heartbeat is sent every 15 seconds while idle. Disconnected subscribers are removed.
+
+```bash
+curl -N "http://127.0.0.1:7842/v1/runtime/events?request_id=demo-42" \
+  -H "Accept: text/event-stream"
+```
+
+A representative event:
+
+```json
+{
+  "event_id": "evt-...",
+  "request_id": "demo-42",
+  "sequence": 2,
+  "event_type": "context_budget_checked",
+  "timestamp": "2026-12-20T11:00:00Z",
+  "stage": "context",
+  "status": "completed",
+  "message": "Rendered prompt token budget checked",
+  "details": {
+    "prompt_tokens": 3120,
+    "output_tokens": 1024,
+    "context_window": 8192,
+    "remaining_tokens": 4048,
+    "fits": true
+  },
+  "client_id": "desktop",
+  "session_id": "session-7"
+}
+```
+
+The in-process broker retains the latest 512 events globally and supports at most 64 subscribers, each with a 64-event buffer. If a subscriber is slow, low-priority progress events are dropped before lifecycle/failure/completion events. `GET /v1/runtime/events/status` reports history/subscriber counts and dropped-event totals. Replay is bounded by the in-memory history and is not durable across service restarts. Events are a progress channel, not an authoritative request archive.
+
+Events currently emitted where the Runtime has a reliable boundary include request accepted/started/completed/cancelled/failed; exact rendered-context budget checks and overflow; content extraction start/warning/completion; and tool-code validation start/repair/completion/failure. Payloads contain counts and safe metadata only, not prompts, file contents, credentials or full tool outputs. The Runtime does not fabricate token-progress percentages. Queue wait, prompt-evaluation duration, model TTFT and inter-token latency are not exposed until the underlying engine provides reliable phase measurements. The `processing_time_ms` in content responses measures the Runtime processing call, not network latency.
+
+### Python tool program validation
+
+`POST /v1/runtime/tool-code/validate` accepts Python source and the tool names/argument schemas supplied by the Client. The Runtime parses the source with `ast`, statically checks the supported grammar and tool arguments, adds only unambiguous allowlisted standard-library imports, and returns the original/repaired source, a tool-call plan, repair log and structured diagnostics.
+
+```json
+{
+  "source": "result = tools.search(query='weather')",
+  "tools": {
+    "search": {
+      "properties": {"query": {"type": "string"}},
+      "required": ["query"]
+    }
+  },
+  "max_iterations": 20,
+  "repair_missing_imports": true
+}
+```
+
+The validator rejects unregistered tools, unknown/missing arguments, literal type mismatches, dynamic keyword expansion, unsupported method calls, dunder/reflection access, unsafe imports, filesystem/network/process access, unbounded loops and loops over an excessive number of literal iterations. Bounded loops are limited to literal `range()`, literal list/tuple values, or a tool-result slice such as `results[:10]`. The registry is limited to 256 tools, 128 arguments per tool and 512 KiB serialized size. Source is limited to 256 KiB and the default maximum loop count is 20 (configurable from 1 to 100 per request).
+
+The Runtime never calls `eval` or `exec`, does not import arbitrary packages and does not execute generated programs. A valid response is static validation only, not a security guarantee. The Client must execute the validated program in its own restricted environment, validate actual runtime argument values, enforce runtime time/resource limits, and retain tool results securely. See `execution_boundary: "client_only"` in the response.
 
 ## Configuration
 
