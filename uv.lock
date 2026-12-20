@@ -39,7 +39,7 @@ wheels = [
 
 [[package]]
 name = "arc-v2-inference-runtime"
-version = "0.3.13"
+version = "0.3.14"
 source = { editable = "." }
 dependencies = [
     { name = "arc-v2-service-runner" },
