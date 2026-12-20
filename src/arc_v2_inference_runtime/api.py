@@ -1087,6 +1087,10 @@ async def audio_speech(req: AudioSpeechRequest, request: Request):
                     "message": str(exc)[:500],
                 }
                 yield (json.dumps(error_packet, ensure_ascii=False) + "\n").encode("utf-8")
+            finally:
+                close_stream = getattr(speech_stream, "close", None)
+                if callable(close_stream):
+                    close_stream()
 
         return StreamingResponse(
             chunk_body(),
