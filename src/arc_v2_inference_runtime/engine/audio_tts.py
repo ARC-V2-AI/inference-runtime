@@ -121,7 +121,7 @@ class MoonshineTTSProvider:
 
     def _find_piper_voice(self, language: str) -> str | None:
         module = self._module()
-        voices = module.list_tts_voices(language)
+        voices = module.list_tts_voices(language.split("-", 1)[0])
         candidates: list[str] = []
         for field in ("present", "downloadable"):
             values = voices.get(field, []) if isinstance(voices, dict) else []
