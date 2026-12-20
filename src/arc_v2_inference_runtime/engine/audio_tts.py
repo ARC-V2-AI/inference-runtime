@@ -70,7 +70,7 @@ class MoonshineTTSProvider:
         self._active_language: str | None = None
         self._active_voice: str | None = None
         self._active_provider: str | None = None
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
 
     @staticmethod
     def package_available() -> bool:
@@ -212,6 +212,73 @@ class MoonshineTTSProvider:
             raise RuntimeError("TTS provider returned non-finite audio samples")
         return output, int(sample_rate), str(self._active_provider), str(self._active_voice or "")
 
+    def stream(
+        self,
+        text: str,
+        *,
+        language: str | None = None,
+        voice: str | None = None,
+    ) -> Iterator[tuple[np.ndarray, int, str, str, str]]:
+        """Yield mono float PCM chunks: samples, rate, provider, voice, text."""
+        text = str(text)
+        if not text.strip():
+            raise ValueError("TTS input text must not be empty")
+        selected_language = normalize_tts_language(language, self.default_language)
+        with self._lock:
+            synthesizer = self._get_synthesizer(selected_language, voice)
+            iterator = iter(synthesizer.stream(text))
+            try:
+                first = next(iterator)
+            except Exception as primary_error:
+                if not self.piper_fallback or self._active_provider == "piper":
+                    raise RuntimeError(f"Speech streaming failed: {primary_error}") from primary_error
+                fallback_voice = self._find_piper_voice(selected_language)
+                if fallback_voice is None:
+                    raise RuntimeError(
+                        f"Speech streaming failed and no Piper fallback is available: {primary_error}"
+                    ) from primary_error
+                close = getattr(iterator, "close", None)
+                if callable(close):
+                    close()
+                self._close_active()
+                synthesizer = self._new_synthesizer(selected_language, fallback_voice)
+                self._tts = synthesizer
+                self._active_language = selected_language
+                self._active_voice = fallback_voice
+                self._active_provider = "piper"
+                iterator = iter(synthesizer.stream(text))
+                try:
+                    first = next(iterator)
+                except Exception as fallback_error:
+                    raise RuntimeError(f"Piper speech streaming failed: {fallback_error}") from fallback_error
+
+            chunks = (first, *())  # keep the first item separate from the streaming iterator
+            for chunk in chunks:
+                yield self._normalize_stream_chunk(chunk)
+            for chunk in iterator:
+                yield self._normalize_stream_chunk(chunk)
+
+    def _normalize_stream_chunk(
+        self, chunk: Any
+    ) -> tuple[np.ndarray, int, str, str, str]:
+        output = np.asarray(chunk.samples, dtype=np.float32)
+        if output.ndim == 2:
+            output = output.mean(axis=1)
+        if output.ndim != 1 or output.size == 0:
+            raise RuntimeError("TTS provider returned an empty or non-mono audio chunk")
+        if not np.isfinite(output).all():
+            raise RuntimeError("TTS provider returned non-finite audio samples")
+        sample_rate = int(chunk.sample_rate)
+        if sample_rate <= 0:
+            raise RuntimeError("TTS provider returned an invalid sample rate")
+        return (
+            output,
+            sample_rate,
+            str(self._active_provider or "moonshine"),
+            str(self._active_voice or ""),
+            str(getattr(chunk, "text", "") or ""),
+        )
+
     def close(self) -> None:
         with self._lock:
             self._close_active()
@@ -234,3 +301,11 @@ def encode_wav(samples: np.ndarray, sample_rate: int) -> bytes:
         stream.setframerate(int(sample_rate))
         stream.writeframes(pcm.tobytes())
     return buffer.getvalue()
+
+
+def encode_pcm16(samples: np.ndarray) -> bytes:
+    """Encode mono float PCM as little-endian 16-bit PCM."""
+    audio = np.asarray(samples, dtype=np.float32)
+    if audio.ndim != 1 or audio.size == 0 or not np.isfinite(audio).all():
+        raise ValueError("PCM encoding requires finite, non-empty mono audio")
+    return (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
