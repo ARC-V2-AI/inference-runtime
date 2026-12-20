@@ -42,6 +42,9 @@ from arc_v2_inference_runtime.constants import (
     ARC_RUNTIME_MAX_IMAGE_BYTES,
     ARC_RUNTIME_MAX_OUTPUT_TOKENS,
     ARC_RUNTIME_MAX_TOOL_CALL_TOKENS,
+    ARC_RUNTIME_REASONING_BUDGET_HIGH,
+    ARC_RUNTIME_REASONING_BUDGET_LOW,
+    ARC_RUNTIME_REASONING_BUDGET_MEDIUM,
     ARC_RUNTIME_MAX_VIDEO_BYTES,
     ARC_RUNTIME_MMPROJ_PATH,
     ARC_RUNTIME_MMPROJ_USE_GPU,
@@ -328,6 +331,9 @@ class EngineConfig:
     # Tool calls often contain complete source files or other large values.
     # Their budget is independent from ordinary assistant prose.
     max_tool_call_tokens: int = 4096
+    reasoning_budget_low: int = 256
+    reasoning_budget_medium: int = 768
+    reasoning_budget_high: int = 1536
     context_safety_margin_tokens: int = 16
     context_snapshot_max_bytes: int = 2 * 1024**3
     context_idle_ttl_s: int = 3600
@@ -557,6 +563,13 @@ class EngineConfig:
             raise RuntimeError("ARC_RUNTIME_MAX_OUTPUT_TOKENS must be positive")
         if ARC_RUNTIME_MAX_TOOL_CALL_TOKENS.value < 1:
             raise RuntimeError("ARC_RUNTIME_MAX_TOOL_CALL_TOKENS must be positive")
+        reasoning_budgets = {
+            "ARC_RUNTIME_REASONING_BUDGET_LOW": ARC_RUNTIME_REASONING_BUDGET_LOW.value,
+            "ARC_RUNTIME_REASONING_BUDGET_MEDIUM": ARC_RUNTIME_REASONING_BUDGET_MEDIUM.value,
+            "ARC_RUNTIME_REASONING_BUDGET_HIGH": ARC_RUNTIME_REASONING_BUDGET_HIGH.value,
+        }
+        if any(value < 0 for value in reasoning_budgets.values()):
+            raise RuntimeError("ARC_RUNTIME_REASONING_BUDGET_* values cannot be negative")
         if ARC_RUNTIME_CONTEXT_SAFETY_MARGIN.value < 0:
             raise RuntimeError("ARC_RUNTIME_CONTEXT_SAFETY_MARGIN cannot be negative")
         if ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES.value < 1:
@@ -647,6 +660,9 @@ class EngineConfig:
             ),
             max_output_tokens=int(ARC_RUNTIME_MAX_OUTPUT_TOKENS.value),
             max_tool_call_tokens=int(ARC_RUNTIME_MAX_TOOL_CALL_TOKENS.value),
+            reasoning_budget_low=int(ARC_RUNTIME_REASONING_BUDGET_LOW.value),
+            reasoning_budget_medium=int(ARC_RUNTIME_REASONING_BUDGET_MEDIUM.value),
+            reasoning_budget_high=int(ARC_RUNTIME_REASONING_BUDGET_HIGH.value),
             context_safety_margin_tokens=int(ARC_RUNTIME_CONTEXT_SAFETY_MARGIN.value),
             context_snapshot_max_bytes=int(ARC_RUNTIME_CONTEXT_SNAPSHOT_MAX_BYTES.value),
             context_idle_ttl_s=int(ARC_RUNTIME_CONTEXT_IDLE_TTL_S.value),

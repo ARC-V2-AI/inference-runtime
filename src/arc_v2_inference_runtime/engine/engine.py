@@ -286,6 +286,12 @@ class Engine:
             "max_output_tokens": output_tokens,
             "output_budget_kind": "tool_call" if context.include_tools else "chat",
             "configured_tool_call_tokens": int(self.config.max_tool_call_tokens),
+            "reasoning_effort": req.reasoning_effort,
+            "reasoning_budget_tokens": self._reasoning_budget(req, context.initial_mode),
+            "base_output_tokens": max(
+                0,
+                output_tokens - self._reasoning_budget(req, context.initial_mode),
+            ),
             "safety_margin_tokens": safety_margin,
             "context_window": context_window,
             "remaining_tokens": max(
@@ -723,6 +729,25 @@ class Engine:
 
         return "auto"
 
+    def _reasoning_budget(self, req: ChatRequest, initial_mode: str) -> int:
+        """Resolve extra generation headroom for the requested reasoning effort.
+
+        The allowance is added to the normal response/tool-call budget and is
+        included in exact context inspection. It is a ceiling, not a promise
+        that a model will spend every reserved token on reasoning.
+        """
+        if not self.model.protocol.supports_reasoning or req.reasoning_effort == "none":
+            return 0
+        if req.reasoning_effort == "low":
+            return int(self.config.reasoning_budget_low)
+        if req.reasoning_effort in {"medium", "on"}:
+            return int(self.config.reasoning_budget_medium)
+        if req.reasoning_effort == "high":
+            return int(self.config.reasoning_budget_high)
+        if req.reasoning_effort == "auto" and initial_mode == "reasoning":
+            return int(self.config.reasoning_budget_medium)
+        return 0
+
     def _thinking_enabled(
         self,
         req: ChatRequest,
@@ -734,9 +759,9 @@ class Engine:
         model-native rendered state when the template opened reasoning.
         """
 
-        if req.reasoning_effort == "none":
+        if not self.model.protocol.supports_reasoning or req.reasoning_effort == "none":
             return False
-        if req.reasoning_effort == "on":
+        if req.reasoning_effort in {"low", "medium", "high", "on"}:
             return True
         return initial_mode == "reasoning"
 
@@ -771,13 +796,23 @@ class Engine:
             template_kwargs: dict[str, Any] = {}
             if req.reasoning_effort == "none":
                 template_kwargs["enable_thinking"] = False
-            elif req.reasoning_effort == "on":
+            elif req.reasoning_effort in {"low", "medium", "high", "on"}:
                 template_kwargs["enable_thinking"] = True
+            if req.reasoning_effort in {"low", "medium", "high"}:
+                # Model templates may opt into a native effort variable. Older
+                # templates simply ignore it and still receive enable_thinking.
+                template_kwargs["reasoning_effort"] = req.reasoning_effort
             kwargs["template_kwargs"] = template_kwargs
 
         return renderer.render(**kwargs)
 
-    def _chat_output_budget(self, req: ChatRequest, *, include_tools: bool) -> int:
+    def _chat_output_budget(
+        self,
+        req: ChatRequest,
+        *,
+        include_tools: bool,
+        reasoning_budget: int = 0,
+    ) -> int:
         """Choose the generation ceiling used by context fitting and sampling.
 
         Tool calls can carry large source-code or structured-data arguments.
@@ -787,10 +822,12 @@ class Engine:
         """
         prose_budget = int(req.max_output_tokens or self.config.max_output_tokens)
         if not include_tools:
-            return prose_budget
+            return prose_budget + reasoning_budget
         if req.max_tool_call_tokens is not None:
-            return int(req.max_tool_call_tokens)
-        return max(prose_budget, int(self.config.max_tool_call_tokens))
+            tool_budget = int(req.max_tool_call_tokens)
+        else:
+            tool_budget = max(prose_budget, int(self.config.max_tool_call_tokens))
+        return tool_budget + reasoning_budget
 
     def _prepare_chat(self, req: ChatRequest) -> _ChatGeneration:
         protocol = self.model.protocol
@@ -818,6 +855,7 @@ class Engine:
             req.reasoning_effort,
         )
         thinking_enabled = self._thinking_enabled(req, initial_mode)
+        reasoning_budget = self._reasoning_budget(req, initial_mode)
 
         stops = list(
             dict.fromkeys(
@@ -829,7 +867,8 @@ class Engine:
         )
 
         sampling = self._sampling_kwargs(req, thinking_enabled)
-        output_budget = self._chat_output_budget(req, include_tools=include_tools)
+        base_output_budget = self._chat_output_budget(req, include_tools=include_tools)
+        output_budget = base_output_budget + reasoning_budget
         sampling["max_tokens"] = output_budget
 
         return _ChatGeneration(
