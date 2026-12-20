@@ -372,14 +372,17 @@ async def runtime_context_status(
     request_id = _request_id(request)
     response.headers["X-ARC-Request-ID"] = request_id
     client_id = _required_client_id(request)
-    lock = engine.context_lock(context_id, client_id)
-    await lock.acquire()
+    lock = None
+    acquired = False
     try:
+        lock = engine.context_lock(context_id, client_id)
+        await lock.acquire()
+        acquired = True
         return engine.context_status(context_id, client_id)
     except ContextStoreError as exc:
         raise _context_http_error(exc) from exc
     finally:
-        if lock.locked():
+        if acquired and lock is not None and lock.locked():
             lock.release()
 
 
@@ -391,14 +394,17 @@ async def suspend_runtime_context(
     request_id = _request_id(request)
     response.headers["X-ARC-Request-ID"] = request_id
     client_id = _required_client_id(request)
-    lock = engine.context_lock(context_id, client_id)
-    await lock.acquire()
+    lock = None
+    acquired = False
     _publish_request_event(
         _event_hub(request), request, request_id, "context_snapshot_started",
         stage="context_lifecycle", status="running",
         message="Copying the live llama.cpp context to a host-RAM snapshot",
     )
     try:
+        lock = engine.context_lock(context_id, client_id)
+        await lock.acquire()
+        acquired = True
         result = await engine.suspend_context(context_id, client_id)
     except ContextStoreError as exc:
         _publish_request_event(
@@ -407,8 +413,15 @@ async def suspend_runtime_context(
             message="Context snapshot could not be completed safely",
         )
         raise _context_http_error(exc) from exc
+    except RuntimeError as exc:
+        _publish_request_event(
+            _event_hub(request), request, request_id, "context_snapshot_failed",
+            stage="context_lifecycle", status="failed",
+            message="Native context snapshot operation failed",
+        )
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
-        if lock.locked():
+        if acquired and lock is not None and lock.locked():
             lock.release()
     _publish_request_event(
         _event_hub(request), request, request_id, "context_suspend_completed",
@@ -427,13 +440,16 @@ async def resume_runtime_context(
     request_id = _request_id(request)
     response.headers["X-ARC-Request-ID"] = request_id
     client_id = _required_client_id(request)
-    lock = engine.context_lock(context_id, client_id)
-    await lock.acquire()
+    lock = None
+    acquired = False
     _publish_request_event(
         _event_hub(request), request, request_id, "context_restore_started",
         stage="context_lifecycle", status="running", message="Restoring the requested inference context",
     )
     try:
+        lock = engine.context_lock(context_id, client_id)
+        await lock.acquire()
+        acquired = True
         result = await engine.resume_context(context_id, client_id)
     except ContextStoreError as exc:
         _publish_request_event(
@@ -442,8 +458,15 @@ async def resume_runtime_context(
             message="Context restore could not be completed safely",
         )
         raise _context_http_error(exc) from exc
+    except RuntimeError as exc:
+        _publish_request_event(
+            _event_hub(request), request, request_id, "context_restore_failed",
+            stage="context_lifecycle", status="failed",
+            message="Native context restore operation failed",
+        )
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
-        if lock.locked():
+        if acquired and lock is not None and lock.locked():
             lock.release()
     event_type = "context_restore_completed" if result["restored"] else "context_restore_fallback"
     _publish_request_event(
@@ -463,14 +486,19 @@ async def release_runtime_context(
     request_id = _request_id(request)
     response.headers["X-ARC-Request-ID"] = request_id
     client_id = _required_client_id(request)
-    lock = engine.context_lock(context_id, client_id)
-    await lock.acquire()
+    lock = None
+    acquired = False
     try:
+        lock = engine.context_lock(context_id, client_id)
+        await lock.acquire()
+        acquired = True
         result = await engine.release_context(context_id, client_id)
     except ContextStoreError as exc:
         raise _context_http_error(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
-        if lock.locked():
+        if acquired and lock is not None and lock.locked():
             lock.release()
     _publish_request_event(
         _event_hub(request), request, request_id, "context_release_completed",
@@ -615,9 +643,7 @@ async def _chat_completions(req: ChatRequest, request: Request, response: Respon
                     "Use the stateless chat endpoint for multimodal requests."
                 ),
             )
-        if prior_messages and any(
-            message.role in {"system", "assistant"} for message in req.messages
-        ):
+        if any(message.role in {"system", "assistant"} for message in req.messages):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -714,12 +740,37 @@ async def _chat_completions_impl(
         async def event_stream():
             sent_role = False
             acc = _Accumulator()
+            context_committed = False
             _publish_request_event(hub, request, request_id, "request_started", stage="generation", status="running", message="Chat generation entered the serialized runtime queue")
             try:
                 async for chunk in engine.generate_chat(
                     fitted, context_id=context_id, context_owner_id=context_owner_id
                 ):
                     acc.add(chunk)
+                    # Commit the assistant turn before sending the terminal chunk.
+                    # If the stream is disconnected immediately after this chunk,
+                    # retained messages and the completed KV state still agree.
+                    if (
+                        chunk.finish_reason is not None
+                        and context_id is not None
+                        and context_owner_id is not None
+                        and not context_committed
+                    ):
+                        try:
+                            engine.replace_context_messages(
+                                context_id, context_owner_id,
+                                [*fitted.messages, acc.to_message()],
+                                prompt_tokens=int(budget["prompt_tokens"]),
+                            )
+                        except ContextStoreError as exc:
+                            await engine.invalidate_context(context_id, context_owner_id)
+                            _publish_request_event(
+                                hub, request, request_id, "request_failed",
+                                stage="context", status="failed",
+                                message="Generated turn could not be committed to retained context state",
+                            )
+                            raise _context_http_error(exc) from exc
+                        context_committed = True
                     delta = ChatCompletionChunkDelta()
                     if not sent_role:
                         delta.role = "assistant"
@@ -759,11 +810,13 @@ async def _chat_completions_impl(
                         usage=chunk.usage,
                     )
                     yield f"data: {out.model_dump_json(exclude_none=True)}\n\n"
-                if context_id is not None and context_owner_id is not None:
-                    engine.replace_context_messages(
-                        context_id, context_owner_id,
-                        [*fitted.messages, acc.to_message()],
-                        prompt_tokens=int(budget["prompt_tokens"]),
+                if (
+                    context_id is not None
+                    and context_owner_id is not None
+                    and not context_committed
+                ):
+                    raise RuntimeError(
+                        "Retained-context generation ended without a terminal completion chunk"
                     )
                 _publish_request_event(hub, request, request_id, "request_completed", stage="generation", status="completed",
                     message="Chat generation completed", details=acc.usage,

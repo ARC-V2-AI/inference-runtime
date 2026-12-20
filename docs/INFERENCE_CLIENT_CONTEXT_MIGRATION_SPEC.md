@@ -113,7 +113,7 @@ Example sequence:
 5. The Client stores the same assistant response in its own durable transcript.
 6. On the next user turn, the Client sends only the new user message.
 
-Do not resend the system prompt, earlier user messages or prior assistant responses on every call. Once a context contains messages, the Runtime enforces this contract: only new user/tool messages are accepted; a later system or assistant message is rejected with HTTP 409. Seed system instructions and any assistant history during context creation/rehydration, not as a later delta.
+Do not resend the system prompt, earlier user messages or prior assistant responses on every call. The Runtime enforces this contract for every retained-context chat request, including the first one: only new user/tool messages are accepted; system or assistant messages are rejected with HTTP 409. Seed system instructions and any assistant history during context creation/rehydration, not as a later delta.
 
 ### Tool-call cycles
 

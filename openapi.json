@@ -97,7 +97,7 @@
             }
           }
         ],
-        "description": "When both X-ARC-Client-ID and X-ARC-Context-ID are supplied, request messages are a delta containing only new user/tool messages. The Runtime prepends retained messages and stores its assistant response. System/assistant messages in a later delta are rejected. Retained contexts are text-only; image/audio/video requests must use the stateless endpoint."
+        "description": "When both X-ARC-Client-ID and X-ARC-Context-ID are supplied, request messages are a delta containing only new user/tool messages. This applies to the first retained-context turn too; system/assistant messages must be seeded via POST /v1/runtime/contexts and are rejected in chat deltas. The Runtime prepends retained messages and stores its assistant response. Retained contexts are text-only; image/audio/video requests must use the stateless endpoint."
       }
     },
     "/v1/completions": {
