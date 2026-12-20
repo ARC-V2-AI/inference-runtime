@@ -1042,6 +1042,7 @@ async def audio_speech(req: AudioSpeechRequest, request: Request):
             raise HTTPException(status_code=503, detail="TTS provider returned no audio chunks")
 
         first_samples, sample_rate, provider, voice, first_text = first
+        from arc_v2_inference_runtime.engine.audio_tts import encode_pcm16
 
         def encode_chunk(
             samples, chunk_rate: int, chunk_text: str, sequence: int,
@@ -1060,7 +1061,6 @@ async def audio_speech(req: AudioSpeechRequest, request: Request):
             return (json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
         def chunk_body():
-            from arc_v2_inference_runtime.engine.audio_tts import encode_pcm16
             try:
                 yield encode_chunk(first_samples, sample_rate, first_text, 0, provider, voice)
                 sequence = 1
