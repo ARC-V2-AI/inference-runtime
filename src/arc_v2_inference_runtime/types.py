@@ -197,7 +197,7 @@ def normalize_system_message_order(messages: list[ChatMessage]) -> list[ChatMess
     return [system_message, *remaining_messages]
 
 
-ReasoningEffort = Literal["auto", "none", "on"]
+ReasoningEffort = Literal["auto", "none", "low", "medium", "high", "on"]
 
 
 class ToolChoiceFunction(BaseModel):

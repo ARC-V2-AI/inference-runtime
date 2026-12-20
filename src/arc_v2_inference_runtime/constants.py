@@ -34,6 +34,13 @@ ARC_RUNTIME_MAX_OUTPUT_TOKENS = Constant(default=3072, type=int)
 ARC_RUNTIME_MAX_TOOL_CALL_TOKENS = Constant(default=4096, type=int)
 ARC_RUNTIME_CONTEXT_SAFETY_MARGIN = Constant(default=16, type=int)
 
+# Additional generation headroom reserved for model-native reasoning.
+# These are per-request defaults; applications can select the effort through
+# the SDK without restarting Runtime.
+ARC_RUNTIME_REASONING_BUDGET_LOW = Constant(default=256, type=int)
+ARC_RUNTIME_REASONING_BUDGET_MEDIUM = Constant(default=768, type=int)
+ARC_RUNTIME_REASONING_BUDGET_HIGH = Constant(default=1536, type=int)
+
 
 # Dedicated embedding model settings. Qwen3 Embedding requires last-token pooling.
 ARC_RUNTIME_EMBEDDING_N_CTX = Constant(default=8192, type=int)

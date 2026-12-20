@@ -50,7 +50,7 @@ Its responsibilities include:
 - Optional dedicated embedding-model support.
 
 The runtime exposes an OpenAI-compatible HTTP interface with additional endpoints for model metadata, tokenization, context inspection, and runtime monitoring.
-OpenAI-style chat and completion requests default to non-streaming responses and `reasoning_effort="none"`; clients opt into SSE with `"stream": true`, or explicitly request reasoning with `"reasoning_effort": "auto"`/`"on"`. Dedicated document embeddings are split into bounded chunks when `input_type="document"`, then combined into one token-weighted vector per input. Raw/query inputs that exceed the safe embedding limit return a clear 400 error.
+OpenAI-style chat and completion requests default to non-streaming responses and `reasoning_effort="none"`; clients opt into SSE with `"stream": true`. Chat clients can request `"auto"`, `"none"`, `"low"`, `"medium"` or `"high"` reasoning effort (the legacy `"on"` value aliases `"medium"`). Dedicated document embeddings are split into bounded chunks when `input_type="document"`, then combined into one token-weighted vector per input. Raw/query inputs that exceed the safe embedding limit return a clear 400 error.
 
 ## Architecture
 
@@ -272,9 +272,18 @@ Chat and completion requests support context controls:
 
 The runtime reserves space for generation and a configurable safety margin before accepting a request.
 
-Tool-enabled requests have an independent generation budget configured through `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS`.
+Tool-enabled requests have an independent generation budget configured through `ARC_RUNTIME_MAX_TOOL_CALL_TOKENS`. Applications can override it per request with `max_tool_call_tokens`; this is important for smaller subagent context windows because the tool-call budget is otherwise reserved at the server default.
 
-Use `/v1/context/inspect` to inspect the rendered prompt, token count, available context, and whether a request fits before generating a response.
+Reasoning effort is request-scoped:
+
+- `none` disables model-native reasoning when the model exposes a supported reasoning format.
+- `low`, `medium` and `high` enable reasoning and reserve additional generation headroom.
+- `auto` follows a model/template that already opens a native reasoning section.
+- Legacy `on` maps to `medium`.
+
+The extra headroom is a token ceiling for the full generated turn (reasoning plus final text/tool call), not a guarantee of how many tokens the model will spend reasoning. Runtime includes this allowance in prompt-fit inspection. Defaults are configurable with `ARC_RUNTIME_REASONING_BUDGET_LOW` (256), `ARC_RUNTIME_REASONING_BUDGET_MEDIUM` (768) and `ARC_RUNTIME_REASONING_BUDGET_HIGH` (1536). Set a budget to `0` to disable the extra allowance for that level. Existing `ARC_RUNTIME_SAMPLING_*_THINKING` values continue to control the sampler used while reasoning is enabled.
+
+Use `/v1/context/inspect` to inspect the rendered prompt, token count, reasoning allowance, tool-call budget, available context, and whether a request fits before generating a response.
 
 ## Retained Contexts and KV Snapshots
 

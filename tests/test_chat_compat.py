@@ -99,3 +99,77 @@ class EmptyCompletionPayloadTests(unittest.TestCase):
             payload["choices"], [{"index": 0, "text": "", "finish_reason": "stop"}]
         )
         self.assertEqual(payload["usage"]["total_tokens"], 0)
+
+
+
+class ReasoningEffortRequestTests(unittest.TestCase):
+    def test_chat_request_accepts_reasoning_effort_levels(self):
+        from arc_v2_inference_runtime.types import ChatRequest
+
+        for effort in ("auto", "none", "low", "medium", "high", "on"):
+            request = ChatRequest(
+                messages=[{"role": "user", "content": "Think about this."}],
+                reasoning_effort=effort,
+            )
+            self.assertEqual(request.reasoning_effort, effort)
+
+    def test_chat_request_rejects_unknown_reasoning_effort(self):
+        from pydantic import ValidationError
+        from arc_v2_inference_runtime.types import ChatRequest
+
+        with self.assertRaises(ValidationError):
+            ChatRequest(
+                messages=[{"role": "user", "content": "Think about this."}],
+                reasoning_effort="extreme",
+            )
+
+    def test_reasoning_budget_levels_are_resolved_and_model_aware(self):
+        from types import SimpleNamespace
+        from arc_v2_inference_runtime.engine.engine import Engine
+        from arc_v2_inference_runtime.types import ChatRequest
+
+        engine = Engine.__new__(Engine)
+        engine.config = SimpleNamespace(
+            reasoning_budget_low=256,
+            reasoning_budget_medium=768,
+            reasoning_budget_high=1536,
+        )
+        engine.model = SimpleNamespace(
+            protocol=SimpleNamespace(supports_reasoning=True)
+        )
+        for effort, expected in (
+            ("none", 0), ("low", 256), ("medium", 768),
+            ("on", 768), ("high", 1536), ("auto", 768),
+        ):
+            request = ChatRequest(
+                messages=[{"role": "user", "content": "Think."}],
+                reasoning_effort=effort,
+            )
+            initial_mode = "reasoning" if effort == "auto" else "auto"
+            self.assertEqual(engine._reasoning_budget(request, initial_mode), expected)
+
+        engine.model.protocol.supports_reasoning = False
+        request = ChatRequest(
+            messages=[{"role": "user", "content": "Think."}],
+            reasoning_effort="high",
+        )
+        self.assertEqual(engine._reasoning_budget(request, "auto"), 0)
+
+    def test_tool_call_budget_includes_reasoning_headroom(self):
+        from types import SimpleNamespace
+        from arc_v2_inference_runtime.engine.engine import Engine
+        from arc_v2_inference_runtime.types import ChatRequest
+
+        engine = Engine.__new__(Engine)
+        engine.config = SimpleNamespace(max_output_tokens=1024, max_tool_call_tokens=4096)
+        request = ChatRequest(
+            messages=[{"role": "user", "content": "Call a tool."}],
+            max_output_tokens=768,
+            max_tool_call_tokens=1024,
+        )
+        self.assertEqual(
+            engine._chat_output_budget(
+                request, include_tools=True, reasoning_budget=768
+            ),
+            1792,
+        )
