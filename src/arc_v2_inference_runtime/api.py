@@ -524,7 +524,7 @@ async def runtime_version(request: Request):
         if getattr(route, "path", "") in expected
     }
     return {
-        "service_version": "0.3.12",
+        "service_version": "0.3.13",
         "api_module": __file__,
         "openai_routes_registered": sorted(registered),
         "openai_routes_missing": sorted(expected - registered),
