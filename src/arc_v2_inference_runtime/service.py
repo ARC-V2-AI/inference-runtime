@@ -14,7 +14,7 @@ class InferenceRuntime(Service):
     def __init__(self) -> None:
         super().__init__(
             name="ARC Inference Runtime Server",
-            version="0.3.8",
+            version="0.3.13",
             description="Inference server backend for ARC",
         )
 
