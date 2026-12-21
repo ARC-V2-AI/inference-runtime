@@ -40,7 +40,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install isolated test dependencies
-        run: python -m pip install --upgrade fastapi httpx numpy pytest pytest-asyncio git+https://github.com/ARC-V2-AI/util.git
+        run: python -m pip install --upgrade fastapi httpx numpy pytest pytest-asyncio
       - name: Test provider and fallback behavior
         env:
           PYTHONPATH: src
