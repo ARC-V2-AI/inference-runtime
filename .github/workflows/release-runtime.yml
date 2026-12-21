@@ -64,7 +64,18 @@ jobs:
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if git ls-remote --exit-code origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG_COMMIT="$(git ls-remote origin "refs/tags/${TAG}^{}" | awk '{print $1}')"
+            if [[ -z "${TAG_COMMIT}" ]]; then
+              TAG_COMMIT="$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')"
+            fi
+            if [[ "${TAG_COMMIT}" != "${GITHUB_SHA}" ]]; then
+              echo "Release tag ${TAG} points to ${TAG_COMMIT}, not this source commit ${GITHUB_SHA}."
+              echo "Refusing to overwrite release assets for a different source revision."
+              exit 1
+            fi
+            echo "Verified release tag ${TAG} points to this commit."
+          else
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
