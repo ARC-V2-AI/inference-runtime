@@ -183,6 +183,19 @@ For asynchronous applications, use `AsyncInferenceClient`.
 
 The client and runtime are separate components: the runtime provides inference resources and the HTTP API, while the client provides application-facing Python interfaces and local tool execution.
 
+## OpenAPI contract
+
+The checked-in `openapi.json` describes the HTTP API. Its version is tied to the package version in `pyproject.toml`; Runtime contract tests check the version and key routes so API/version drift is caught in CI.
+
+Regenerate the schema after changing FastAPI routes or request/response models:
+
+```bash
+uv run python scripts/export_openapi.py
+uv run pytest -q tests/test_api_contract.py
+```
+
+Commit the regenerated schema with the implementation change. The Runtime's `/v1/runtime/version` endpoint and OpenAPI `info.version` should both describe the installed package version.
+
 ## API Reference
 
 All inference endpoints are available under `/v1`.

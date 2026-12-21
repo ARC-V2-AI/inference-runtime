@@ -6,6 +6,7 @@ import json
 import logging
 import time
 import uuid
+from arc_v2_inference_runtime.version import get_runtime_version
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -53,7 +54,9 @@ from arc_v2_inference_runtime.engine.multimodal import has_native_multimodal_par
 from arc_v2_inference_runtime.engine.tool_code import validate_tool_code
 
 log = logging.getLogger(__name__)
-app = FastAPI(debug=ARC_RUNTIME_DEBUG.value)
+
+
+app = FastAPI(debug=ARC_RUNTIME_DEBUG.value, version=get_runtime_version())
 app.state.event_hub = RuntimeEventHub()
 VERSION = "/v1"
 
