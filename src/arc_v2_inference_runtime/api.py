@@ -1056,12 +1056,21 @@ async def audio_transcriptions(req: AudioTranscriptionRequest, request: Request)
             ffmpeg_path=engine.audio_fallback.ffmpeg_path,
             sample_rate=16_000,
         )
-        transcript = await asyncio.to_thread(
-            engine.audio_fallback.transcribe_pcm,
-            samples,
-            16_000,
-            req.language,
-        )
+        if req.architecture is None:
+            transcript = await asyncio.to_thread(
+                engine.audio_fallback.transcribe_pcm,
+                samples,
+                16_000,
+                req.language,
+            )
+        else:
+            transcript = await asyncio.to_thread(
+                engine.audio_fallback.transcribe_pcm,
+                samples,
+                16_000,
+                req.language,
+                architecture=req.architecture,
+            )
         language = req.language or engine.audio_fallback.default_language
     except HTTPException:
         raise

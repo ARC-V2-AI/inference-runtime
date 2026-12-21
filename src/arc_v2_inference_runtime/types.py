@@ -96,6 +96,7 @@ class AudioTranscriptionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     audio: str = Field(min_length=1, max_length=28_000_000)
     language: str | None = Field(default=None, max_length=16)
+    architecture: Literal["tiny", "base", "tiny-streaming", "base-streaming", "small-streaming", "medium-streaming"] | None = None
     filename: str | None = Field(default=None, max_length=255)
 
 

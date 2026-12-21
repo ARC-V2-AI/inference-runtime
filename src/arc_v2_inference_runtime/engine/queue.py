@@ -32,6 +32,8 @@ class RequestQueue:
         self._queue: asyncio.Queue[_Job | object] = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None  # pyright: ignore[reportMissingTypeArgument]
         self._jobs: dict[str, _Job] = {}
+        self._pending_ids: list[str] = []
+        self._active_job: _Job | None = None
 
     def start(self) -> None:
         if self._worker_task is None:
@@ -45,12 +47,24 @@ class RequestQueue:
             await task
             self._worker_task = None
 
-    def status(self) -> dict[str, int | bool]:
+    def status(self) -> dict[str, Any]:
+        """Return accurate active/pending state, including workers still stopping after disconnect."""
+        active = self._active_job
         return {
             "running": self._worker_task is not None and not self._worker_task.done(),
-            "pending": self._queue.qsize(),
-            "active": int(bool(self._jobs)),
+            "pending": len(self._pending_ids),
+            "active": int(active is not None),
+            "active_job_id": active.id if active is not None else None,
+            "pending_job_ids": list(self._pending_ids),
         }
+
+    def cancel(self, job_id: str) -> bool:
+        """Signal one queued or active job to stop at its next cancellation check."""
+        job = self._jobs.get(str(job_id))
+        if job is None:
+            return False
+        job.cancel_event.set()
+        return True
 
     async def submit(
         self,
@@ -69,6 +83,7 @@ class RequestQueue:
             loop=asyncio.get_running_loop(),
         )
         self._jobs[job.id] = job
+        self._pending_ids.append(job.id)
         await self._queue.put(job)
 
         try:
@@ -89,10 +104,9 @@ class RequestQueue:
             raise
         except (asyncio.CancelledError, GeneratorExit):
             # Client disconnected / consumer stopped iterating — stop the worker early.
+            # The worker loop removes the job only after the underlying thread exits.
             job.cancel_event.set()
             raise
-        finally:
-            self._jobs.pop(job.id, None)
 
     async def _worker_loop(self) -> None:
         while True:
@@ -101,10 +115,19 @@ class RequestQueue:
                 return
             if not isinstance(item, _Job):
                 continue
-            await self._run_job(item)
+            if item.id in self._pending_ids:
+                self._pending_ids.remove(item.id)
+            self._active_job = item
+            try:
+                await self._run_job(item)
+            finally:
+                self._active_job = None
+                self._jobs.pop(item.id, None)
 
     async def _run_job(self, job: _Job) -> None:
         loop = job.loop or asyncio.get_running_loop()
+        if job.cancel_event.is_set():
+            return
 
         def _thread_target() -> None:
             try:

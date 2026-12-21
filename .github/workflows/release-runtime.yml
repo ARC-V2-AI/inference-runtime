@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: runtime-release-assets-v0.5.0
+  group: runtime-release-assets-v0.5.1
   cancel-in-progress: false
 
 jobs:
@@ -44,8 +44,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f dist/arc_v2_inference_runtime-0.5.0-py3-none-any.whl
-          test -f dist/arc_v2_inference_runtime-0.5.0.tar.gz
+          test -f dist/arc_v2_inference_runtime-0.5.1-py3-none-any.whl
+          test -f dist/arc_v2_inference_runtime-0.5.1.tar.gz
           ls -lh dist/
 
       - name: Upload assets to the existing GitHub release
@@ -54,5 +54,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release view v0.5.0 --repo "$GITHUB_REPOSITORY"
-          gh release upload v0.5.0 dist/arc_v2_inference_runtime-0.5.0-py3-none-any.whl dist/arc_v2_inference_runtime-0.5.0.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+          if ! gh release view v0.5.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create v0.5.1 \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "ARC Inference Runtime v0.5.1" \
+              --notes "Patch release with request queue lifecycle fixes and configurable Moonshine transcription quality."
+          fi
+          gh release upload v0.5.1 dist/arc_v2_inference_runtime-0.5.1-py3-none-any.whl dist/arc_v2_inference_runtime-0.5.1.tar.gz --repo "$GITHUB_REPOSITORY" --clobber

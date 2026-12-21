@@ -68,3 +68,35 @@ def test_audio_transcription_route_rejects_invalid_base64():
 
     assert response.status_code == 400
     assert "valid base64" in response.json()["detail"]
+
+
+
+def test_audio_transcription_route_passes_optional_model_architecture(monkeypatch):
+    observed = {}
+
+    def transcribe(samples, sample_rate, language, architecture=None):
+        observed["architecture"] = architecture
+        return "Qwen, llama.cpp und Python."
+
+    monkeypatch.setattr(
+        audio,
+        "decode_audio_bytes",
+        lambda payload, **kwargs: np.asarray([0.0, 0.1], dtype=np.float32),
+    )
+    api.app.state.engine = SimpleNamespace(
+        audio_fallback=SimpleNamespace(
+            ffmpeg_path="ffmpeg", default_language="de", transcribe_pcm=transcribe,
+        )
+    )
+    api.app.state.event_hub = api.RuntimeEventHub()
+
+    with TestClient(api.app) as client:
+        response = client.post(
+            "/v1/audio/transcriptions",
+            json={
+                "audio": base64.b64encode(b"wav-data").decode("ascii"),
+                "language": "de", "architecture": "small-streaming",
+            },
+        )
+    assert response.status_code == 200
+    assert observed["architecture"] == "small-streaming"
