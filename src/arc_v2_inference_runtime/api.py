@@ -6,6 +6,8 @@ import json
 import logging
 import time
 import uuid
+from jinja2 import TemplateError
+
 from arc_v2_inference_runtime.version import get_runtime_version
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -1325,6 +1327,20 @@ async def inspect_context(req: ChatRequest, request: Request):
     try:
         prepared = await engine.prepare_multimodal_request(req)
         return {"model": engine.model_name, **engine.count_chat_context(prepared)}
+    except TemplateError as exc:
+        message = str(exc).strip()
+        if "No user query found in messages" in message:
+            detail = (
+                "Context inspection needs a non-empty user message for the active "
+                "model chat template."
+            )
+        else:
+            detail = (
+                "Context inspection could not render the active model chat template: "
+                + message[:400]
+            )
+        log.warning("Context inspection rejected by model template: %s", detail)
+        raise HTTPException(status_code=400, detail=detail) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
