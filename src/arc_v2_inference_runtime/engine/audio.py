@@ -227,7 +227,7 @@ class MoonshineAudioFallback:
             )
         return selected
 
-    def _effective_model_arch(self, language: str) -> str:
+    def _effective_model_arch(self, language: str, requested: str | None = None) -> str:
         """Choose a low-latency architecture published for this language.
 
         The default tiny-streaming architecture is available for most current
@@ -237,13 +237,24 @@ class MoonshineAudioFallback:
         back to that language's tiny streaming model instead of failing.
         """
         available = _LANGUAGE_ARCHITECTURES.get(language, set())
-        if self.model_arch in available:
-            return self.model_arch
-        if self.model_arch.endswith("-streaming") and "tiny-streaming" in available:
-            if self.model_arch != "tiny-streaming":
+        preferred = (requested or self.model_arch).strip().lower().replace("_", "-")
+        if requested is not None:
+            if preferred not in _ARCHITECTURE_NAMES:
+                raise ValueError(f"Unknown Moonshine architecture {preferred!r}.")
+            if preferred not in available:
+                allowed = ", ".join(sorted(available)) or "none"
+                raise ValueError(
+                    f"Moonshine architecture {preferred!r} is unavailable for {language!r}. "
+                    f"Available architectures: {allowed}."
+                )
+            return preferred
+        if preferred in available:
+            return preferred
+        if preferred.endswith("-streaming") and "tiny-streaming" in available:
+            if preferred != "tiny-streaming":
                 logger.warning(
                     "Moonshine architecture %s is unavailable for %s; using tiny-streaming",
-                    self.model_arch,
+                    preferred,
                     language,
                 )
             return "tiny-streaming"
@@ -278,7 +289,7 @@ class MoonshineAudioFallback:
             )
         return candidate
 
-    def _download_model(self, language: str) -> tuple[Path, Any]:
+    def _download_model(self, language: str, architecture: str | None = None) -> tuple[Path, Any]:
         if not self.auto_download:
             raise RuntimeError(
                 f"Moonshine model for {language!r} is not cached and automatic downloads are disabled. "
@@ -294,7 +305,7 @@ class MoonshineAudioFallback:
         import moonshine_voice
         from moonshine_voice.download import get_model_for_language
 
-        effective_arch = self._effective_model_arch(language)
+        effective_arch = self._effective_model_arch(language, architecture)
         requested_arch = self._enum_architecture(moonshine_voice, effective_arch)
         logger.info(
             "Resolving Moonshine STT model: language=%s architecture=%s cache=%s",
@@ -360,8 +371,13 @@ class MoonshineAudioFallback:
             # Compatibility with package releases whose constructor did not expose options.
             return transcriber_type(model_path=str(model_path), model_arch=model_arch)
 
-    def _get_transcriber(self, language: str) -> Any:
-        if self._transcriber is not None and self._active_language == language:
+    def _get_transcriber(self, language: str, architecture: str | None = None) -> Any:
+        effective_arch = self._effective_model_arch(language, architecture)
+        if (
+            self._transcriber is not None
+            and self._active_language == language
+            and self._active_model_arch == effective_arch
+        ):
             return self._transcriber
 
         if self._transcriber is not None:
@@ -370,20 +386,22 @@ class MoonshineAudioFallback:
             if callable(close):
                 close()
 
-        if self.model_path is not None and language == self.default_language:
+        if (
+            self.model_path is not None
+            and language == self.default_language
+            and effective_arch == self._effective_model_arch(language)
+        ):
             model_path = self.model_path
             import moonshine_voice
 
-            model_arch = self._enum_architecture(
-                moonshine_voice, self._effective_model_arch(language)
-            )
+            model_arch = self._enum_architecture(moonshine_voice, effective_arch)
         else:
-            model_path, model_arch = self._download_model(language)
+            model_path, model_arch = self._download_model(language, effective_arch)
 
         self._transcriber = self._load(language, model_path, model_arch)
         self._active_language = language
         self._active_model_path = model_path
-        self._active_model_arch = self._effective_model_arch(language)
+        self._active_model_arch = effective_arch
         return self._transcriber
 
     def transcribe_pcm(
@@ -391,6 +409,7 @@ class MoonshineAudioFallback:
         samples: np.ndarray,
         sample_rate: int = 16000,
         language: str | None = None,
+        architecture: str | None = None,
     ) -> str:
         samples = np.asarray(samples, dtype=np.float32)
         if samples.ndim != 1:
@@ -403,8 +422,9 @@ class MoonshineAudioFallback:
             raise ValueError("Audio sample rate must be positive")
 
         selected_language = self._validate_language(language)
+        selected_architecture = self._effective_model_arch(selected_language, architecture)
         with self._lock:
-            transcriber = self._get_transcriber(selected_language)
+            transcriber = self._get_transcriber(selected_language, selected_architecture)
             transcript = transcriber.transcribe_without_streaming(
                 samples, sample_rate=int(sample_rate)
             )
