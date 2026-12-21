@@ -267,7 +267,8 @@ class GenerationRequest(BaseModel):
 
 
 class ChatRequest(GenerationRequest):
-    messages: list[ChatMessage] = Field(min_length=1)
+    # Empty deltas are valid only for a retained Runtime context that already owns history.
+    messages: list[ChatMessage] = Field(default_factory=list)
     tools: list[Tool] = Field(default_factory=list)
     # Tool calls may transport complete source files; this budget is distinct
     # from ordinary prose output.
