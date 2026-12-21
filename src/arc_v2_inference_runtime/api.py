@@ -663,6 +663,11 @@ async def _chat_completions(req: ChatRequest, request: Request, response: Respon
         await lock.acquire()
         acquired = True
         prior_messages = engine.context_messages(context_id, owner_client_id)
+        if not prior_messages and not req.messages:
+            raise HTTPException(
+                status_code=400,
+                detail="A retained Runtime context needs at least one message before an empty continuation delta.",
+            )
         combined = req.model_copy(update={"messages": [*prior_messages, *req.messages]})
         if has_native_multimodal_parts(combined.messages):
             raise HTTPException(
@@ -723,6 +728,11 @@ async def _chat_completions_impl(
     context_owner_id: str | None = None,
 ):
     engine = _get_engine(request)
+    if not req.messages and context_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Stateless chat requests require at least one message.",
+        )
     completion_id = _new_id("chatcmpl")
     created = int(time.time())
     request_id = _request_id(request)

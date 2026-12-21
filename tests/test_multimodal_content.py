@@ -576,3 +576,16 @@ class MoonshineFallbackTests(unittest.TestCase):
             self.assertEqual(captured["language"], "de")
             self.assertEqual(captured["wanted_model_arch"], ModelArch.TINY_STREAMING)
             self.assertEqual(captured["cache_root"], Path(temp_dir))
+
+
+
+class EmptyContextDeltaTests(unittest.TestCase):
+    def test_chat_request_accepts_empty_messages_for_context_deltas(self):
+        request = ChatRequest.model_validate({"messages": []})
+        self.assertEqual(request.messages, [])
+
+    def test_chat_request_still_parses_normal_messages(self):
+        request = ChatRequest.model_validate({
+            "messages": [{"role": "user", "content": "continue"}]
+        })
+        self.assertEqual(request.messages[0].content, "continue")
