@@ -79,3 +79,9 @@ def test_messages_without_system_role_keep_their_order():
 
     assert [message.role for message in request.messages] == ["user", "assistant"]
     assert [message.content for message in request.messages] == ["first", "second"]
+
+
+
+def test_empty_chat_messages_are_valid_for_context_deltas():
+    request = ChatRequest.model_validate({"messages": []})
+    assert request.messages == []

@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: runtime-release-assets-v0.5.2
+  group: runtime-release-assets-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -37,28 +37,38 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v6
 
+      - name: Read runtime version
+        id: version
+        run: |
+          VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Build wheel and source distribution
         run: uv build
 
       - name: Verify release artifacts
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          test -f dist/arc_v2_inference_runtime-0.5.2-py3-none-any.whl
-          test -f dist/arc_v2_inference_runtime-0.5.2.tar.gz
+          test -f "dist/arc_v2_inference_runtime-${VERSION}-py3-none-any.whl"
+          test -f "dist/arc_v2_inference_runtime-${VERSION}.tar.gz"
           ls -lh dist/
 
-      - name: Upload assets to the existing GitHub release
+      - name: Create tag/release and upload assets
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          if ! gh release view v0.5.2 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create v0.5.2 \
+          TAG="v${VERSION}"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
-              --title "ARC Inference Runtime v0.5.2" \
-              --notes "Patch release with request queue lifecycle fixes and configurable Moonshine transcription quality."
+              --title "ARC Inference Runtime $TAG" \
+              --notes "ARC Inference Runtime ${VERSION}."
           fi
-          gh release upload v0.5.2 dist/arc_v2_inference_runtime-0.5.2-py3-none-any.whl dist/arc_v2_inference_runtime-0.5.2.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" "dist/arc_v2_inference_runtime-${VERSION}-py3-none-any.whl" "dist/arc_v2_inference_runtime-${VERSION}.tar.gz" --repo "$GITHUB_REPOSITORY" --clobber

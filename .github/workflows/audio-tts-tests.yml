@@ -9,6 +9,7 @@ on:
       - "src/arc_v2_inference_runtime/types.py"
       - "tests/test_audio_tts.py"
       - "tests/test_audio_transcription*.py"
+      - "tests/test_system_message_normalization.py"
       - "src/arc_v2_inference_runtime/engine/queue.py"
       - "tests/test_request_queue.py"
       - ".github/workflows/audio-tts-tests.yml"
@@ -41,4 +42,4 @@ jobs:
       - name: Test provider and fallback behavior
         env:
           PYTHONPATH: src
-        run: python -m pytest -q tests/test_audio_tts.py tests/test_audio_transcription.py tests/test_audio_transcription_api.py tests/test_request_queue.py
+        run: python -m pytest -q tests/test_audio_tts.py tests/test_audio_transcription.py tests/test_audio_transcription_api.py tests/test_request_queue.py tests/test_system_message_normalization.py
