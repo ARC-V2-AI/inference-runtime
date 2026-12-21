@@ -40,8 +40,16 @@ jobs:
       - name: Read runtime version
         id: version
         run: |
+          set -euo pipefail
           VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          PREVIOUS_VERSION="$(git show "${GITHUB_SHA}^:pyproject.toml" 2>/dev/null | python -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["project"]["version"])' 2>/dev/null || true)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" != "$PREVIOUS_VERSION" ]]; then
+            echo "release_required=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_required=false" >> "$GITHUB_OUTPUT"
+            echo "Package version is unchanged; build/CI only, no release tag or assets will be published."
+          fi
 
       - name: Build wheel and source distribution
         run: uv build
@@ -57,14 +65,25 @@ jobs:
           ls -lh dist/
 
       - name: Create tag/release and upload assets
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.version.outputs.release_required == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if git ls-remote --exit-code origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG_COMMIT="$(git ls-remote origin "refs/tags/${TAG}^{}" | awk '{print $1}')"
+            if [[ -z "${TAG_COMMIT}" ]]; then
+              TAG_COMMIT="$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')"
+            fi
+            if [[ "${TAG_COMMIT}" != "${GITHUB_SHA}" ]]; then
+              echo "Release tag ${TAG} points to ${TAG_COMMIT}, not this source commit ${GITHUB_SHA}."
+              echo "Refusing to overwrite release assets for a different source revision."
+              exit 1
+            fi
+            echo "Verified release tag ${TAG} points to this commit."
+          else
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
