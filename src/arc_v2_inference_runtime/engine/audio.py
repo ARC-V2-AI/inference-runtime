@@ -338,7 +338,7 @@ class MoonshineAudioFallback:
         )
         return resolved_path, actual_arch
 
-    def _load(self, language: str, model_path: Path, model_arch: Any) -> Any:
+    def _load(self, language: str, model_path: Path, model_arch: Any, architecture: str | None = None) -> Any:
         if not self.configured:
             raise RuntimeError(
                 "Audio STT is unavailable. Ensure FFmpeg and the Moonshine Voice dependency are installed, "
@@ -358,7 +358,7 @@ class MoonshineAudioFallback:
         logger.info(
             "Loading Moonshine CPU STT model: language=%s architecture=%s path=%s",
             language,
-            self._effective_model_arch(language),
+            architecture or self._effective_model_arch(language),
             model_path,
         )
         try:
@@ -398,7 +398,7 @@ class MoonshineAudioFallback:
         else:
             model_path, model_arch = self._download_model(language, effective_arch)
 
-        self._transcriber = self._load(language, model_path, model_arch)
+        self._transcriber = self._load(language, model_path, model_arch, effective_arch)
         self._active_language = language
         self._active_model_path = model_path
         self._active_model_arch = effective_arch

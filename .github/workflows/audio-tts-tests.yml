@@ -16,6 +16,10 @@ on:
     paths:
       - "src/arc_v2_inference_runtime/engine/audio_tts.py"
       - "tests/test_audio_tts.py"
+      - "src/arc_v2_inference_runtime/engine/audio.py"
+      - "src/arc_v2_inference_runtime/api.py"
+      - "src/arc_v2_inference_runtime/types.py"
+      - "tests/test_audio_transcription*.py"
       - "src/arc_v2_inference_runtime/engine/queue.py"
       - "tests/test_request_queue.py"
       - ".github/workflows/audio-tts-tests.yml"

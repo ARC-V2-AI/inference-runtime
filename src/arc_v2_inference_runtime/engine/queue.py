@@ -104,13 +104,9 @@ class RequestQueue:
             raise
         except (asyncio.CancelledError, GeneratorExit):
             # Client disconnected / consumer stopped iterating — stop the worker early.
+            # The worker loop removes the job only after the underlying thread exits.
             job.cancel_event.set()
             raise
-        finally:
-            # Keep the job registered until the worker thread has actually
-            # stopped; a disconnected HTTP consumer does not stop that thread
-            # synchronously.
-            pass
 
     async def _worker_loop(self) -> None:
         while True:
