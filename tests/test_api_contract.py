@@ -89,3 +89,17 @@ def test_runtime_api_route_contract_is_declared_in_fastapi_source() -> None:
     for path, methods in expected_methods.items():
         assert path in routes, f"Missing Runtime contract route: {path}"
         assert methods <= routes[path], f"Missing method for Runtime route: {path}"
+
+
+
+def test_context_inspection_template_errors_are_reported_as_client_errors() -> None:
+    source = (REPOSITORY_ROOT / "src/arc_v2_inference_runtime/api.py").read_text(
+        encoding="utf-8"
+    )
+    endpoint = source.split("async def inspect_context", 1)[1].split(
+        '@app.get(version_string("/runtime/content/processors"))', 1
+    )[0]
+    assert "except TemplateError as exc:" in endpoint
+    assert "No user query found in messages" in endpoint
+    assert "status_code=400" in endpoint
+    assert "non-empty user message" in endpoint
