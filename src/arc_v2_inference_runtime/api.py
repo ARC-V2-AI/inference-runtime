@@ -4,11 +4,9 @@ import asyncio
 import base64
 import json
 import logging
-import tomllib
 import time
 import uuid
-from importlib.metadata import PackageNotFoundError, version as package_version
-from pathlib import Path
+from arc_v2_inference_runtime.version import get_runtime_version
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -58,24 +56,7 @@ from arc_v2_inference_runtime.engine.tool_code import validate_tool_code
 log = logging.getLogger(__name__)
 
 
-def _runtime_package_version() -> str:
-    """Return the installed package version, or read it from source metadata."""
-    try:
-        return package_version("arc-v2-inference-runtime")
-    except PackageNotFoundError:
-        project_file = Path(__file__).resolve().parents[2] / "pyproject.toml"
-        try:
-            with project_file.open("rb") as file:
-                project = tomllib.load(file).get("project", {})
-            version_value = project.get("version")
-            if isinstance(version_value, str) and version_value:
-                return version_value
-        except (OSError, tomllib.TOMLDecodeError):
-            pass
-        return "0.0.0+unknown"
-
-
-app = FastAPI(debug=ARC_RUNTIME_DEBUG.value, version=_runtime_package_version())
+app = FastAPI(debug=ARC_RUNTIME_DEBUG.value, version=get_runtime_version())
 app.state.event_hub = RuntimeEventHub()
 VERSION = "/v1"
 
