@@ -649,10 +649,17 @@ class _Accumulator:
 
 async def _chat_completions(req: ChatRequest, request: Request, response: Response):
     """OpenAI-compatible chat endpoint with optional ARC delta-context semantics."""
-    engine = _get_engine(request)
     context_id = _correlation(request).get("context_id")
     if not context_id:
+        if not req.messages:
+            raise HTTPException(
+                status_code=400,
+                detail="At least one message is required for stateless chat requests.",
+            )
+        engine = _get_engine(request)
         return await _chat_completions_impl(req, request, response)
+
+    engine = _get_engine(request)
 
     owner_client_id = _required_client_id(request)
     lock = None
@@ -663,7 +670,13 @@ async def _chat_completions(req: ChatRequest, request: Request, response: Respon
         await lock.acquire()
         acquired = True
         prior_messages = engine.context_messages(context_id, owner_client_id)
-        combined = req.model_copy(update={"messages": [*prior_messages, *req.messages]})
+        combined_messages = [*prior_messages, *req.messages]
+        if not combined_messages:
+            raise HTTPException(
+                status_code=400,
+                detail="An empty delta requires a retained context containing at least one message.",
+            )
+        combined = req.model_copy(update={"messages": combined_messages})
         if has_native_multimodal_parts(combined.messages):
             raise HTTPException(
                 status_code=409,
@@ -1308,6 +1321,8 @@ async def tokenize(req: TokenizeRequest, request: Request):
 @app.post(version_string("/context/inspect"))
 @app.post(version_string("/chat/context"), include_in_schema=False)
 async def inspect_context(req: ChatRequest, request: Request):
+    if not req.messages:
+        raise HTTPException(status_code=400, detail="At least one message is required for context inspection.")
     engine = _get_engine(request)
     try:
         prepared = await engine.prepare_multimodal_request(req)
